@@ -21,10 +21,12 @@ from PySide6.QtWidgets import (
     QSlider,
     QSpinBox,
     QSplitter,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
+from epicycles import EpicycleWidget
 from mplwidget import ACTIVE_EPS, MplWidget
 from piano import PianoStripWidget
 
@@ -721,7 +723,7 @@ class FourierSynthWindow(QMainWindow):
         splitter = QSplitter(Qt.Orientation.Vertical)
         splitter.setChildrenCollapsible(False)
 
-        # Plot card
+        # Plot card (Waveform + Spectrum  |  Animated Epicycles)
         plot_card = QFrame()
         plot_card.setProperty("class", "card")
         plot_layout = QVBoxLayout(plot_card)
@@ -730,11 +732,37 @@ class FourierSynthWindow(QMainWindow):
 
         plot_header = QHBoxLayout()
         plot_header.setSpacing(6)
+
+        view_lbl = QLabel("View")
+        view_lbl.setProperty("class", "muted")
+        plot_header.addWidget(view_lbl)
+
+        self.view_mode_buttons = {}
+        for view_key, label in (
+            ("plots", "Waveform + Spectrum"),
+            ("epicycles", "Epicycles"),
+        ):
+            btn = QPushButton(label)
+            btn.setCheckable(True)
+            btn.setChecked(view_key == "plots")
+            btn.setProperty("class", "segBtn")
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _checked, v=view_key: self._on_view_mode_changed(v))
+            plot_header.addWidget(btn)
+            self.view_mode_buttons[view_key] = btn
+
         plot_header.addStretch(1)
+
+        # Right-side controls for Waveform + Spectrum
+        self.spec_controls_widget = QWidget()
+        spec_row = QHBoxLayout(self.spec_controls_widget)
+        spec_row.setContentsMargins(0, 0, 0, 0)
+        spec_row.setSpacing(6)
 
         spec_lbl = QLabel("Spectrum")
         spec_lbl.setProperty("class", "muted")
-        plot_header.addWidget(spec_lbl)
+        spec_row.addWidget(spec_lbl)
 
         self.spec_mode_buttons = {}
         for mode_key, label in (
@@ -749,13 +777,56 @@ class FourierSynthWindow(QMainWindow):
             btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _checked, m=mode_key: self._on_spectrum_mode_changed(m))
-            plot_header.addWidget(btn)
+            spec_row.addWidget(btn)
             self.spec_mode_buttons[mode_key] = btn
 
+        # Right-side controls for Epicycles
+        self.epi_controls_widget = QWidget()
+        epi_row = QHBoxLayout(self.epi_controls_widget)
+        epi_row.setContentsMargins(0, 0, 0, 0)
+        epi_row.setSpacing(6)
+
+        self.epi_pause_btn = QPushButton("Pause")
+        self.epi_pause_btn.setCheckable(True)
+        self.epi_pause_btn.setProperty("class", "segBtn")
+        self.epi_pause_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.epi_pause_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.epi_pause_btn.toggled.connect(self._on_epi_pause_toggled)
+        epi_row.addWidget(self.epi_pause_btn)
+
+        spd_lbl = QLabel("Speed")
+        spd_lbl.setProperty("class", "muted")
+        self.epi_speed_spin = QDoubleSpinBox()
+        self.epi_speed_spin.setRange(0.1, 4.0)
+        self.epi_speed_spin.setDecimals(1)
+        self.epi_speed_spin.setSingleStep(0.2)
+        self.epi_speed_spin.setSuffix("x")
+        self.epi_speed_spin.setValue(1.0)
+        self.epi_speed_spin.setFixedWidth(64)
+        self.epi_speed_spin.valueChanged.connect(self._on_epi_speed_changed)
+
+        circ_lbl = QLabel("Circles")
+        circ_lbl.setProperty("class", "muted")
+        self.epi_circles_spin = QSpinBox()
+        self.epi_circles_spin.setRange(1, 50)
+        self.epi_circles_spin.setValue(20)
+        self.epi_circles_spin.setFixedWidth(56)
+        self.epi_circles_spin.valueChanged.connect(self._on_epi_circles_changed)
+
+        for w_item in (spd_lbl, self.epi_speed_spin, circ_lbl, self.epi_circles_spin):
+            epi_row.addWidget(w_item)
+
+        self.epi_controls_widget.setVisible(False)
+        plot_header.addWidget(self.spec_controls_widget)
+        plot_header.addWidget(self.epi_controls_widget)
         plot_layout.addLayout(plot_header)
 
+        self.viz_stack = QStackedWidget()
         self.mpl_widget = MplWidget()
-        plot_layout.addWidget(self.mpl_widget, 1)
+        self.epicycle_widget = EpicycleWidget()
+        self.viz_stack.addWidget(self.mpl_widget)
+        self.viz_stack.addWidget(self.epicycle_widget)
+        plot_layout.addWidget(self.viz_stack, 1)
         splitter.addWidget(plot_card)
 
         # Harmonic mixer area (slim tools row + Sine/Cosine cards)
@@ -1101,6 +1172,9 @@ class FourierSynthWindow(QMainWindow):
             ideal_signal=ideal_sig,
             rms_error=rms_err,
             energy_pct=energy_pct,
+        )
+        self.epicycle_widget.set_coefficients(
+            self.sine_coef, self.cos_coef, self.dc_offset, self.cycles
         )
         self._update_status_bar()
 
@@ -1479,6 +1553,27 @@ class FourierSynthWindow(QMainWindow):
         self.mpl_widget.set_spectrum_mode(mode)
         self._synthesize_and_render()
 
+    def _on_view_mode_changed(self, view_key: str):
+        for key, btn in self.view_mode_buttons.items():
+            btn.blockSignals(True)
+            btn.setChecked(key == view_key)
+            btn.blockSignals(False)
+        is_epi = view_key == "epicycles"
+        self.viz_stack.setCurrentIndex(1 if is_epi else 0)
+        self.spec_controls_widget.setVisible(not is_epi)
+        self.epi_controls_widget.setVisible(is_epi)
+        self.epicycle_widget.set_active(is_epi)
+
+    def _on_epi_pause_toggled(self, paused: bool):
+        self.epi_pause_btn.setText("Resume" if paused else "Pause")
+        self.epicycle_widget.set_paused(paused)
+
+    def _on_epi_speed_changed(self, value: float):
+        self.epicycle_widget.set_speed(value)
+
+    def _on_epi_circles_changed(self, value: int):
+        self.epicycle_widget.set_max_circles(value)
+
     # ------------------------------------------------------------------
     # Audio Engine (Live phase-continuous streaming, Nyquist band-limited)
     # ------------------------------------------------------------------
@@ -1713,6 +1808,7 @@ class FourierSynthWindow(QMainWindow):
         super().keyReleaseEvent(event)
 
     def closeEvent(self, event):
+        self.epicycle_widget.set_active(False)
         self.stop_playback()
         super().closeEvent(event)
 
