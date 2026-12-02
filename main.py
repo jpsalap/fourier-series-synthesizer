@@ -1,13 +1,15 @@
 import json
+import math
 import sys
 import wave
 from pathlib import Path
 import numpy as np
 import sounddevice as sd
 
-from PySide6.QtCore import QPointF, Qt, Signal
+from PySide6.QtCore import QEvent, QPointF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
     QApplication,
     QComboBox,
     QDoubleSpinBox,
@@ -15,6 +17,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QPushButton,
     QSizePolicy,
@@ -34,6 +37,8 @@ from piano import PianoStripWidget
 NUM_HARMONICS = 100
 BANK_SIZE = 10
 DEFAULT_AUDIO_SAMPLE_RATE = 44100
+MIN_FREQ_HZ = 55.0
+MAX_FREQ_HZ = 2200.0  # Covers full piano range up to C7 (2093.0 Hz)
 
 NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
 
@@ -649,8 +654,6 @@ class HarmonicBankWidget(QFrame):
 class FourierSynthWindow(QMainWindow):
     """Modern Fourier Series visualizer and real-time audio synthesizer."""
 
-    _playbackEnded = Signal(int)
-
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Fourier Series Synthesizer")
@@ -681,6 +684,7 @@ class FourierSynthWindow(QMainWindow):
         self._is_playing = False
         self._piano_playing = False
         self._playback_gen = 0
+        self._finished_gen = -1
         self._audio_stream = None
         self._audio_sample_rate = self._detect_sample_rate()
         self._audio_phase = 0.0
@@ -697,7 +701,10 @@ class FourierSynthWindow(QMainWindow):
             self.cos_coef.copy(),
         )
 
-        self._playbackEnded.connect(self._on_playback_ended)
+        # Lightweight main-thread watcher so PortAudio threads never call Qt directly
+        self._stream_watch_timer = QTimer(self)
+        self._stream_watch_timer.setInterval(40)
+        self._stream_watch_timer.timeout.connect(self._poll_audio_stream)
 
         self._build_ui()
         self._space_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Space), self)
@@ -946,7 +953,7 @@ class FourierSynthWindow(QMainWindow):
         freq_lbl = QLabel("Freq")
         freq_lbl.setProperty("class", "muted")
         self.freq_spin = QDoubleSpinBox()
-        self.freq_spin.setRange(55.0, 2000.0)
+        self.freq_spin.setRange(MIN_FREQ_HZ, MAX_FREQ_HZ)
         self.freq_spin.setDecimals(1)
         self.freq_spin.setSingleStep(10.0)
         self.freq_spin.setSuffix(" Hz")
@@ -1389,24 +1396,30 @@ class FourierSynthWindow(QMainWindow):
         new_sin = np.zeros(NUM_HARMONICS, dtype=np.float64)
         new_cos = np.zeros(NUM_HARMONICS, dtype=np.float64)
 
-        def _fill(target: np.ndarray, raw):
+        def _finite_float(raw_val, name: str) -> float:
+            val = float(raw_val)
+            if not math.isfinite(val):
+                raise ValueError(f"Non-finite numeric value for '{name}'.")
+            return val
+
+        def _fill(target: np.ndarray, raw, field_name: str):
             if isinstance(raw, dict):
                 for k, v in raw.items():
                     n = int(k)
                     if 1 <= n <= NUM_HARMONICS:
-                        target[n - 1] = float(np.clip(float(v), -1.0, 1.0))
+                        target[n - 1] = float(np.clip(_finite_float(v, f"{field_name}[{k}]"), -1.0, 1.0))
             elif isinstance(raw, list):
                 for idx, v in enumerate(raw[:NUM_HARMONICS]):
-                    target[idx] = float(np.clip(float(v), -1.0, 1.0))
+                    target[idx] = float(np.clip(_finite_float(v, f"{field_name}[{idx}]"), -1.0, 1.0))
 
-        _fill(new_sin, data.get("sine_coef", {}))
-        _fill(new_cos, data.get("cos_coef", {}))
+        _fill(new_sin, data.get("sine_coef", {}), "sine_coef")
+        _fill(new_cos, data.get("cos_coef", {}), "cos_coef")
 
         self.sine_coef = new_sin
         self.cos_coef = new_cos
 
         if "freq" in data:
-            self.freq = float(np.clip(float(data["freq"]), 55.0, 2000.0))
+            self.freq = float(np.clip(_finite_float(data["freq"], "freq"), MIN_FREQ_HZ, MAX_FREQ_HZ))
             self.freq_spin.blockSignals(True)
             self.freq_spin.setValue(self.freq)
             self.freq_spin.blockSignals(False)
@@ -1415,18 +1428,19 @@ class FourierSynthWindow(QMainWindow):
             self.cos_bank.set_frequency(self.freq)
 
         if "duration" in data:
-            self.duration = float(np.clip(float(data["duration"]), 0.2, 10.0))
+            self.duration = float(np.clip(_finite_float(data["duration"], "duration"), 0.2, 10.0))
             self.dur_spin.blockSignals(True)
             self.dur_spin.setValue(self.duration)
             self.dur_spin.blockSignals(False)
 
         if "cycles" in data:
-            self.cycles = int(np.clip(int(data["cycles"]), 1, 6))
+            cyc_val = int(round(_finite_float(data["cycles"], "cycles")))
+            self.cycles = int(np.clip(cyc_val, 1, 6))
             self.cycles_spin.blockSignals(True)
             self.cycles_spin.setValue(self.cycles)
             self.cycles_spin.blockSignals(False)
 
-        self.dc_offset = float(np.clip(float(data.get("dc_offset", 0.0)), -1.0, 1.0))
+        self.dc_offset = float(np.clip(_finite_float(data.get("dc_offset", 0.0), "dc_offset"), -1.0, 1.0))
         self.dc_spin.blockSignals(True)
         self.dc_spin.setValue(self.dc_offset)
         self.dc_spin.blockSignals(False)
@@ -1527,17 +1541,18 @@ class FourierSynthWindow(QMainWindow):
 
     def _on_piano_toggled(self, checked: bool):
         self.piano_strip.setVisible(bool(checked))
-        if not checked and self._piano_playing:
-            self._piano_playing = False
-            if not self.loop_audio:
-                self.stop_playback(smooth=True)
+        if not checked:
+            self.piano_strip.release_all()
 
     def _on_piano_note_pressed(self, _midi: int, freq_hz: float):
-        clamped = float(np.clip(freq_hz, 55.0, 2000.0))
+        clamped = float(np.clip(freq_hz, MIN_FREQ_HZ, MAX_FREQ_HZ))
         self.freq_spin.setValue(clamped)
         self._piano_playing = True
         if not self._is_playing or self._audio_fadeout_pos >= 0:
             self.start_playback(force_loop=True)
+        else:
+            # Ensure a held piano note does not cut off if a finite Play clip was already running
+            self._audio_looping = True
 
     def _on_piano_note_released(self, _midi: int):
         if self._piano_playing:
@@ -1718,14 +1733,18 @@ class FourierSynthWindow(QMainWindow):
             self._audio_fadeout_pos = -1
             self._publish_audio_params()
 
+            def _mark_finished(g=gen):
+                self._finished_gen = g
+
             self._audio_stream = sd.OutputStream(
                 samplerate=sr,
                 channels=1,
                 dtype="float32",
                 callback=self._audio_callback,
-                finished_callback=lambda g=gen: self._playbackEnded.emit(g),
+                finished_callback=_mark_finished,
             )
             self._audio_stream.start()
+            self._stream_watch_timer.start()
             self._set_playing_state(True)
         except Exception as exc:
             self._close_audio_stream()
@@ -1733,6 +1752,7 @@ class FourierSynthWindow(QMainWindow):
             self.status_bar.showMessage(f"Audio playback error: {exc}", 5000)
 
     def _close_audio_stream(self):
+        self._stream_watch_timer.stop()
         stream = self._audio_stream
         self._audio_stream = None
         if stream is not None:
@@ -1743,7 +1763,12 @@ class FourierSynthWindow(QMainWindow):
                 pass
 
     def stop_playback(self, smooth: bool = False):
-        if smooth and self._audio_stream is not None and self._audio_fade_len > 1:
+        if (
+            smooth
+            and self._audio_stream is not None
+            and getattr(self._audio_stream, "active", False)
+            and self._audio_fade_len > 1
+        ):
             self._audio_fadeout_pos = 0
             self._set_playing_state(False)
             return
@@ -1751,8 +1776,12 @@ class FourierSynthWindow(QMainWindow):
         self._close_audio_stream()
         self._set_playing_state(False)
 
-    def _on_playback_ended(self, gen: int):
-        if gen == self._playback_gen:
+    def _poll_audio_stream(self):
+        stream = self._audio_stream
+        if stream is None:
+            self._stream_watch_timer.stop()
+            return
+        if self._finished_gen == self._playback_gen or not getattr(stream, "active", False):
             self._close_audio_stream()
             self._set_playing_state(False)
 
@@ -1785,11 +1814,15 @@ class FourierSynthWindow(QMainWindow):
             f"(Space: Play/Stop · Double-click fader: reset)"
         )
 
+    def _is_text_input_focused(self) -> bool:
+        fw = self.focusWidget()
+        return isinstance(fw, (QAbstractSpinBox, QLineEdit))
+
     def keyPressEvent(self, event):
         if (
             self.piano_strip.isVisible()
             and not event.isAutoRepeat()
-            and not isinstance(self.focusWidget(), (QSpinBox, QDoubleSpinBox))
+            and not self._is_text_input_focused()
         ):
             if self.piano_strip.handle_key_press(event.key()):
                 event.accept()
@@ -1800,14 +1833,20 @@ class FourierSynthWindow(QMainWindow):
         if (
             self.piano_strip.isVisible()
             and not event.isAutoRepeat()
-            and not isinstance(self.focusWidget(), (QSpinBox, QDoubleSpinBox))
+            and not self._is_text_input_focused()
         ):
             if self.piano_strip.handle_key_release(event.key()):
                 event.accept()
                 return
         super().keyReleaseEvent(event)
 
+    def changeEvent(self, event):
+        if event.type() == QEvent.Type.WindowDeactivate:
+            self.piano_strip.release_all()
+        super().changeEvent(event)
+
     def closeEvent(self, event):
+        self.piano_strip.release_all()
         self.epicycle_widget.set_active(False)
         self.stop_playback()
         super().closeEvent(event)

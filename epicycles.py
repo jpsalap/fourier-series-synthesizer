@@ -1,4 +1,5 @@
 import math
+import sys
 import numpy as np
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
@@ -7,6 +8,11 @@ from PySide6.QtWidgets import QSizePolicy, QWidget
 
 
 ACTIVE_EPS = 1e-4
+MONO_FONT = (
+    "Menlo" if sys.platform == "darwin"
+    else "Consolas" if sys.platform == "win32"
+    else "DejaVu Sans Mono"
+)
 
 
 class EpicycleWidget(QWidget):
@@ -28,6 +34,7 @@ class EpicycleWidget(QWidget):
         self._theta = 0.0
         self._running = False
         self._paused = False
+        self._hud_font = QFont(MONO_FONT, 8)
 
         self._timer = QTimer(self)
         self._timer.setInterval(16)  # ~60 FPS
@@ -136,16 +143,19 @@ class EpicycleWidget(QWidget):
         wave_x1 = w - 24.0
         wave_w = max(40.0, wave_x1 - wave_x0)
 
-        # Compute vertical scale safely so both circles and waveform fit cleanly
+        # Compute vertical & horizontal scale safely so circles never clip or cross wave_x0
         total_radius = sum(p[1] for p in self._phasors)
-        trace_pts = max(180, int(wave_w * 0.85))
+        max_harmonic = max((p[0] for p in self._phasors), default=1)
+        trace_pts = min(3000, max(240, int(wave_w * 0.85), self._cycles * max_harmonic * 8))
         trace_y = self._evaluate_trace(trace_pts)
         max_wave = float(np.max(np.abs(trace_y))) if len(trace_y) else 1.0
-        bound_y = max(1.15, max_wave * 1.12, (total_radius + abs(self._dc_offset)) * 0.82)
-        scale_y = (h * 0.40) / bound_y
-        scale_r = min(scale_y, (w * 0.165) / max(1.0, total_radius)) if total_radius > 0 else scale_y
-        # Keep circles and waveform on the exact same vertical scale so the horizontal tether matches
-        scale = min(scale_y, scale_r) if total_radius > 1.8 else scale_y
+        bound_y = max(1.15, max_wave * 1.15, total_radius + abs(self._dc_offset))
+        usable_half_h = max(20.0, min(cy - 30.0, h - cy - 16.0))
+        scale_y = usable_half_h / bound_y
+        max_circle_half_w = max(20.0, min(cx - 14.0, wave_x0 - cx - 14.0))
+        scale_r = max_circle_half_w / total_radius if total_radius > 0 else scale_y
+        # Keep circles and waveform on identical scale so horizontal tether stays exact
+        scale = min(scale_y, scale_r)
 
         # Subtle background grid in waveform area
         grid_pen = QPen(QColor("#21262d"), 0.8)
@@ -245,8 +255,7 @@ class EpicycleWidget(QWidget):
 
         # Subtle HUD caption (top-left)
         deg = math.degrees(self._theta) % 360.0
-        hud_font = QFont("Menlo", 8)
-        painter.setFont(hud_font)
+        painter.setFont(self._hud_font)
         painter.setPen(QColor("#8b949e"))
         state_str = "PAUSED" if self._paused else f"{self._speed:.1f}x"
         painter.drawText(

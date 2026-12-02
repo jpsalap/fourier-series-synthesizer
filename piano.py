@@ -1,6 +1,15 @@
+import sys
+
 from PySide6.QtCore import QRectF, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QWidget
+
+
+MONO_FONT = (
+    "Menlo" if sys.platform == "darwin"
+    else "Consolas" if sys.platform == "win32"
+    else "DejaVu Sans Mono"
+)
 
 
 NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
@@ -51,6 +60,7 @@ class PianoKeysCanvas(QWidget):
         self._mouse_down = False
         self._white_rects: list[tuple[int, QRectF]] = []
         self._black_rects: list[tuple[int, QRectF]] = []
+        self._label_font = QFont(MONO_FONT, 8)
 
         self.setMinimumHeight(64)
         self.setMaximumHeight(76)
@@ -161,8 +171,7 @@ class PianoKeysCanvas(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
-        label_font = QFont("Menlo", 8)
-        painter.setFont(label_font)
+        painter.setFont(self._label_font)
 
         # Draw white keys
         for midi, rect in self._white_rects:
@@ -254,6 +263,7 @@ class PianoStripWidget(QFrame):
         self.keys = PianoKeysCanvas(base_octave=4, num_octaves=2)
         self.keys.notePressed.connect(self.notePressed.emit)
         self.keys.noteReleased.connect(self.noteReleased.emit)
+        self._held_key_midis: list[int] = []
 
         row.addWidget(self.oct_down_btn)
         row.addWidget(self.oct_lbl)
@@ -263,6 +273,7 @@ class PianoStripWidget(QFrame):
         self._update_octave_ui()
 
     def _shift_octave(self, delta: int):
+        self._held_key_midis.clear()
         self.keys.set_base_octave(self.keys.base_octave + delta)
         self._update_octave_ui()
 
@@ -272,11 +283,20 @@ class PianoStripWidget(QFrame):
         self.oct_down_btn.setEnabled(b > 2)
         self.oct_up_btn.setEnabled(b < 5)
 
+    def release_all(self):
+        self._held_key_midis.clear()
+        self.keys._mouse_down = False
+        if self.keys._active_midi is not None:
+            self.keys.release_midi(self.keys._active_midi)
+
     def handle_key_press(self, qt_key: int) -> bool:
         semitone = KEY_SEMITONE_MAP.get(qt_key)
         if semitone is None:
             return False
         midi = self.keys.start_midi + semitone
+        if midi in self._held_key_midis:
+            self._held_key_midis.remove(midi)
+        self._held_key_midis.append(midi)
         self.keys.press_midi(midi)
         return True
 
@@ -285,5 +305,11 @@ class PianoStripWidget(QFrame):
         if semitone is None:
             return False
         midi = self.keys.start_midi + semitone
-        self.keys.release_midi(midi)
+        if midi in self._held_key_midis:
+            self._held_key_midis.remove(midi)
+        if self._held_key_midis:
+            # Last-note priority: smoothly return to the previously held key
+            self.keys.press_midi(self._held_key_midis[-1])
+        else:
+            self.keys.release_midi(midi)
         return True
