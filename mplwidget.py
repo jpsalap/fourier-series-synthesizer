@@ -2,8 +2,8 @@
 # -------------------- mplwidget.py --------------------
 # ------------------------------------------------------
 import numpy as np
-from PyQt5.QtWidgets import QSizePolicy, QVBoxLayout, QWidget
-from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
+from PySide6.QtWidgets import QSizePolicy, QVBoxLayout, QWidget
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 
 
@@ -26,7 +26,9 @@ class MplWidget(QWidget):
 
         self.figure = Figure(facecolor=BG_CARD, dpi=100)
         self.canvas = FigureCanvas(self.figure)
-        self.canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.canvas.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
+        )
         self.canvas.setStyleSheet("background-color: transparent;")
 
         gs = self.figure.add_gridspec(1, 2, width_ratios=[1.65, 1.0], wspace=0.22)

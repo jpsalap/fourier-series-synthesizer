@@ -2,9 +2,9 @@ import sys
 import numpy as np
 import sounddevice as sd
 
-from PyQt5.QtCore import Qt, QTimer, pyqtSignal
-from PyQt5.QtGui import QFont
-from PyQt5.QtWidgets import (
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QFont
+from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
     QDoubleSpinBox,
@@ -332,12 +332,12 @@ QStatusBar {{
 class ResettableSlider(QSlider):
     """Vertical fader slider that resets to 0 on double-click."""
 
-    def __init__(self, orientation=Qt.Vertical, parent=None):
+    def __init__(self, orientation=Qt.Orientation.Vertical, parent=None):
         super().__init__(orientation, parent)
         self.setRange(-100, 100)
         self.setSingleStep(1)
         self.setPageStep(10)
-        self.setTickPosition(QSlider.NoTicks)
+        self.setTickPosition(QSlider.TickPosition.NoTicks)
 
     def mouseDoubleClickEvent(self, event):
         self.setValue(0)
@@ -347,9 +347,9 @@ class ResettableSlider(QSlider):
 class HarmonicBankWidget(QFrame):
     """Reusable harmonic mixer panel with bank selector and 10 channel fader strips."""
 
-    coefficientChanged = pyqtSignal(int, float)
-    bankChanged = pyqtSignal(int)
-    zeroBankRequested = pyqtSignal(int)
+    coefficientChanged = Signal(int, float)
+    bankChanged = Signal(int)
+    zeroBankRequested = Signal(int)
 
     def __init__(self, title: str, symbol: str, accent_color: str, slider_class: str, parent=None):
         super().__init__(parent)
@@ -413,28 +413,28 @@ class HarmonicBankWidget(QFrame):
         for slot in range(BANK_SIZE):
             col = QVBoxLayout()
             col.setSpacing(5)
-            col.setAlignment(Qt.AlignHCenter)
+            col.setAlignment(Qt.AlignmentFlag.AlignHCenter)
 
             val_lbl = QLabel("0.00")
             val_lbl.setProperty("class", "faderValue")
-            val_lbl.setAlignment(Qt.AlignCenter)
+            val_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             val_lbl.setMinimumWidth(38)
 
-            slider = ResettableSlider(Qt.Vertical)
+            slider = ResettableSlider(Qt.Orientation.Vertical)
             slider.setProperty("class", slider_class)
             slider.setMinimumHeight(130)
-            slider.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
+            slider.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
             slider.valueChanged.connect(
                 lambda val, s=slot: self._on_slider_moved(s, val)
             )
 
             idx_lbl = QLabel(str(slot + 1))
             idx_lbl.setProperty("class", "faderIndex")
-            idx_lbl.setAlignment(Qt.AlignCenter)
+            idx_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-            col.addWidget(val_lbl, 0, Qt.AlignHCenter)
-            col.addWidget(slider, 1, Qt.AlignHCenter)
-            col.addWidget(idx_lbl, 0, Qt.AlignHCenter)
+            col.addWidget(val_lbl, 0, Qt.AlignmentFlag.AlignHCenter)
+            col.addWidget(slider, 1, Qt.AlignmentFlag.AlignHCenter)
+            col.addWidget(idx_lbl, 0, Qt.AlignmentFlag.AlignHCenter)
             strips_row.addLayout(col, 1)
 
             self.value_labels.append(val_lbl)
@@ -551,7 +551,7 @@ class FourierSynthWindow(QMainWindow):
         main_layout.addWidget(self._build_header_card())
         main_layout.addWidget(self._build_controls_bar())
 
-        splitter = QSplitter(Qt.Vertical)
+        splitter = QSplitter(Qt.Orientation.Vertical)
         splitter.setChildrenCollapsible(False)
 
         # Plot card
@@ -636,7 +636,7 @@ class FourierSynthWindow(QMainWindow):
 
         self.note_badge = QLabel(freq_to_note(self.freq))
         self.note_badge.setProperty("class", "noteBadge")
-        self.note_badge.setAlignment(Qt.AlignCenter)
+        self.note_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.note_badge.setFixedWidth(42)
 
         dur_lbl = QLabel("Dur")
@@ -652,7 +652,7 @@ class FourierSynthWindow(QMainWindow):
 
         vol_lbl = QLabel("Vol")
         vol_lbl.setProperty("class", "muted")
-        self.vol_slider = QSlider(Qt.Horizontal)
+        self.vol_slider = QSlider(Qt.Orientation.Horizontal)
         self.vol_slider.setObjectName("volumeSlider")
         self.vol_slider.setRange(0, 100)
         self.vol_slider.setValue(int(self.volume * 100))
@@ -662,7 +662,7 @@ class FourierSynthWindow(QMainWindow):
         self.play_btn = QPushButton("▶  Play")
         self.play_btn.setObjectName("playBtn")
         self.play_btn.setProperty("playing", False)
-        self.play_btn.setCursor(Qt.PointingHandCursor)
+        self.play_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.play_btn.clicked.connect(self.toggle_playback)
 
         for widget in (
@@ -702,7 +702,7 @@ class FourierSynthWindow(QMainWindow):
             btn = QPushButton(label)
             btn.setCheckable(True)
             btn.setProperty("class", "presetBtn")
-            btn.setCursor(Qt.PointingHandCursor)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _checked, k=key: self.apply_preset(k))
             row.addWidget(btn)
             self.preset_buttons[key] = btn
@@ -741,7 +741,7 @@ class FourierSynthWindow(QMainWindow):
 
         clear_btn = QPushButton("Clear All")
         clear_btn.setProperty("class", "subtleBtn")
-        clear_btn.setCursor(Qt.PointingHandCursor)
+        clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         clear_btn.clicked.connect(self.clear_all)
 
         for widget in (
@@ -989,9 +989,6 @@ class FourierSynthWindow(QMainWindow):
 
 
 def main():
-    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
-    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
-
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setFont(QFont(UI_FONT, 10))
@@ -999,7 +996,7 @@ def main():
 
     window = FourierSynthWindow()
     window.show()
-    sys.exit(app.exec_())
+    sys.exit(app.exec())
 
 
 if __name__ == "__main__":
