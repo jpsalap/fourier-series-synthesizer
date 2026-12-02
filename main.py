@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 )
 
 from mplwidget import ACTIVE_EPS, MplWidget
+from piano import PianoStripWidget
 
 
 NUM_HARMONICS = 100
@@ -676,6 +677,7 @@ class FourierSynthWindow(QMainWindow):
         # Streaming audio state
         self.loop_audio = False
         self._is_playing = False
+        self._piano_playing = False
         self._playback_gen = 0
         self._audio_stream = None
         self._audio_sample_rate = self._detect_sample_rate()
@@ -840,6 +842,12 @@ class FourierSynthWindow(QMainWindow):
 
         main_layout.addWidget(splitter, 1)
 
+        self.piano_strip = PianoStripWidget()
+        self.piano_strip.setVisible(False)
+        self.piano_strip.notePressed.connect(self._on_piano_note_pressed)
+        self.piano_strip.noteReleased.connect(self._on_piano_note_released)
+        main_layout.addWidget(self.piano_strip)
+
         self.status_bar = self.statusBar()
         self._update_status_bar()
 
@@ -961,6 +969,15 @@ class FourierSynthWindow(QMainWindow):
 
         row.addStretch(1)
 
+        # Piano strip toggle
+        self.piano_btn = QPushButton("♪ Piano")
+        self.piano_btn.setCheckable(True)
+        self.piano_btn.setProperty("class", "toggleBtn")
+        self.piano_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.piano_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.piano_btn.setToolTip("Show playable 2-octave piano strip (also plays via keys A-K)")
+        self.piano_btn.toggled.connect(self._on_piano_toggled)
+
         # Ideal target overlay toggle
         self.ideal_btn = QPushButton("Ideal")
         self.ideal_btn.setCheckable(True)
@@ -1008,6 +1025,7 @@ class FourierSynthWindow(QMainWindow):
         clear_btn.clicked.connect(self.clear_all)
 
         for widget in (
+            self.piano_btn,
             self.ideal_btn,
             n_lbl,
             self.terms_spin,
@@ -1433,6 +1451,26 @@ class FourierSynthWindow(QMainWindow):
         self.show_ideal = bool(checked)
         self._synthesize_and_render()
 
+    def _on_piano_toggled(self, checked: bool):
+        self.piano_strip.setVisible(bool(checked))
+        if not checked and self._piano_playing:
+            self._piano_playing = False
+            if not self.loop_audio:
+                self.stop_playback(smooth=True)
+
+    def _on_piano_note_pressed(self, _midi: int, freq_hz: float):
+        clamped = float(np.clip(freq_hz, 55.0, 2000.0))
+        self.freq_spin.setValue(clamped)
+        self._piano_playing = True
+        if not self._is_playing or self._audio_fadeout_pos >= 0:
+            self.start_playback(force_loop=True)
+
+    def _on_piano_note_released(self, _midi: int):
+        if self._piano_playing:
+            self._piano_playing = False
+            if not self.loop_audio:
+                self.stop_playback(smooth=True)
+
     def _on_spectrum_mode_changed(self, mode: str):
         for key, btn in self.spec_mode_buttons.items():
             btn.blockSignals(True)
@@ -1565,7 +1603,7 @@ class FourierSynthWindow(QMainWindow):
         else:
             self.start_playback()
 
-    def start_playback(self):
+    def start_playback(self, force_loop: bool = False):
         reason = self._preflight_audio_check()
         if reason is not None:
             self.status_bar.showMessage(reason, 4000)
@@ -1581,7 +1619,7 @@ class FourierSynthWindow(QMainWindow):
             self._audio_cursor = 0
             self._audio_total_samples = total
             self._audio_fade_len = min(int(0.015 * sr), max(2, total // 4))
-            self._audio_looping = self.loop_audio
+            self._audio_looping = bool(self.loop_audio or force_loop)
             self._audio_fadeout_pos = -1
             self._publish_audio_params()
 
@@ -1651,6 +1689,28 @@ class FourierSynthWindow(QMainWindow):
             f"Peak: {peak:.2f}{err_part}   |   Vol: {int(round(self.volume * 100))}%   "
             f"(Space: Play/Stop · Double-click fader: reset)"
         )
+
+    def keyPressEvent(self, event):
+        if (
+            self.piano_strip.isVisible()
+            and not event.isAutoRepeat()
+            and not isinstance(self.focusWidget(), (QSpinBox, QDoubleSpinBox))
+        ):
+            if self.piano_strip.handle_key_press(event.key()):
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event):
+        if (
+            self.piano_strip.isVisible()
+            and not event.isAutoRepeat()
+            and not isinstance(self.focusWidget(), (QSpinBox, QDoubleSpinBox))
+        ):
+            if self.piano_strip.handle_key_release(event.key()):
+                event.accept()
+                return
+        super().keyReleaseEvent(event)
 
     def closeEvent(self, event):
         self.stop_playback()
