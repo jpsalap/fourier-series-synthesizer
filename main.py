@@ -40,6 +40,26 @@ def freq_to_note(freq_hz: float) -> str:
     return f"{note}{octave}"
 
 
+def compute_ideal_waveform(
+    preset_key: str | None, t_seconds: np.ndarray, freq_hz: float
+) -> np.ndarray | None:
+    """Return the exact analytical target waveform for a preset, or None."""
+    if preset_key is None or len(t_seconds) == 0:
+        return None
+    w = 2.0 * np.pi * freq_hz
+    if preset_key == "sine":
+        return np.sin(w * t_seconds)
+    if preset_key == "cosine":
+        return np.cos(w * t_seconds)
+    if preset_key == "triangle":
+        return (2.0 / np.pi) * np.arcsin(np.clip(np.cos(w * t_seconds), -1.0, 1.0))
+    if preset_key == "sawtooth":
+        return 2.0 * (((t_seconds * freq_hz + 0.5) % 1.0) - 0.5)
+    if preset_key == "square":
+        return (np.pi / 4.0) * np.where(np.sin(w * t_seconds) >= 0.0, 1.0, -1.0)
+    return None
+
+
 def render_harmonics_block(
     phases_1: np.ndarray,
     freq_hz: float,
@@ -617,6 +637,9 @@ class FourierSynthWindow(QMainWindow):
         self.dc_offset = 0.0
         self.preset_harmonics = NUM_HARMONICS
         self.active_preset = None
+        self.show_ideal = True
+        self._last_rms_error = None
+        self._last_energy_pct = None
 
         self.sine_coef = np.zeros(NUM_HARMONICS, dtype=np.float64)
         self.cos_coef = np.zeros(NUM_HARMONICS, dtype=np.float64)
@@ -837,6 +860,16 @@ class FourierSynthWindow(QMainWindow):
 
         row.addStretch(1)
 
+        # Ideal target overlay toggle
+        self.ideal_btn = QPushButton("Ideal")
+        self.ideal_btn.setCheckable(True)
+        self.ideal_btn.setChecked(self.show_ideal)
+        self.ideal_btn.setProperty("class", "toggleBtn")
+        self.ideal_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.ideal_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.ideal_btn.setToolTip("Overlay exact analytical preset curve and RMS error")
+        self.ideal_btn.toggled.connect(self._on_ideal_toggled)
+
         # Preset harmonic truncation (great for visualizing Gibbs phenomenon)
         n_lbl = QLabel("Terms (N)")
         n_lbl.setProperty("class", "muted")
@@ -869,10 +902,12 @@ class FourierSynthWindow(QMainWindow):
 
         clear_btn = QPushButton("Clear All")
         clear_btn.setProperty("class", "subtleBtn")
+        clear_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         clear_btn.clicked.connect(self.clear_all)
 
         for widget in (
+            self.ideal_btn,
             n_lbl,
             self.terms_spin,
             dc_lbl,
@@ -918,12 +953,35 @@ class FourierSynthWindow(QMainWindow):
             + self.cos_coef @ self._cos_basis
         )
         self._publish_audio_params()
+
+        ideal_sig = None
+        rms_err = None
+        energy_pct = None
+        if self.show_ideal and self.active_preset is not None:
+            ideal_sig = compute_ideal_waveform(self.active_preset, self.t, self.freq)
+            if ideal_sig is not None and len(ideal_sig) == len(self.signal):
+                diff = self.signal - ideal_sig
+                mse = float(np.mean(diff ** 2))
+                ideal_power = float(np.mean(ideal_sig ** 2))
+                rms_err = float(np.sqrt(mse))
+                energy_pct = (
+                    float(np.clip(100.0 * (1.0 - mse / ideal_power), 0.0, 100.0))
+                    if ideal_power > 1e-12
+                    else 100.0
+                )
+
+        self._last_rms_error = rms_err
+        self._last_energy_pct = energy_pct
+
         self.mpl_widget.update_plots(
             t_seconds=self.t,
             signal=self.signal,
             sine_coef=self.sine_coef,
             cos_coef=self.cos_coef,
             freq_hz=self.freq,
+            ideal_signal=ideal_sig,
+            rms_error=rms_err,
+            energy_pct=energy_pct,
         )
         self._update_status_bar()
 
@@ -1046,6 +1104,10 @@ class FourierSynthWindow(QMainWindow):
         self.preset_harmonics = int(value)
         if self.active_preset is not None:
             self.apply_preset(self.active_preset)
+
+    def _on_ideal_toggled(self, checked: bool):
+        self.show_ideal = bool(checked)
+        self._synthesize_and_render()
 
     # ------------------------------------------------------------------
     # Audio Engine (Live phase-continuous streaming, Nyquist band-limited)
@@ -1246,10 +1308,15 @@ class FourierSynthWindow(QMainWindow):
         else:
             state = "Ready"
         note = freq_to_note(self.freq)
+        err_part = (
+            f"   |   RMS err: {self._last_rms_error:.4f} ({self._last_energy_pct:.1f}%)"
+            if self._last_rms_error is not None and self._last_energy_pct is not None
+            else ""
+        )
         self.status_bar.showMessage(
             f"{state}   |   f0 = {self.freq:g} Hz ({note})   |   "
             f"Active harmonics: {active_sin} sin, {active_cos} cos   |   "
-            f"Peak: {peak:.2f}   |   Vol: {int(round(self.volume * 100))}%   "
+            f"Peak: {peak:.2f}{err_part}   |   Vol: {int(round(self.volume * 100))}%   "
             f"(Space: Play/Stop · Double-click fader: reset)"
         )
 

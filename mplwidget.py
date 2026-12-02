@@ -15,6 +15,7 @@ TEXT_PRIMARY = "#e6edf3"
 TEXT_MUTED = "#8b949e"
 ACCENT_CYAN = "#38bdf8"
 ACCENT_VIOLET = "#a78bfa"
+ACCENT_AMBER = "#fbbf24"
 ZERO_LINE = "#484f58"
 
 MAX_HARMONICS = 100
@@ -45,6 +46,8 @@ class MplWidget(QWidget):
         self._wave_fill = None
         self._wave_glow = None
         self._wave_line = None
+        self._ideal_line = None
+        self._error_badge = None
         self._sin_bars = None
         self._cos_bars = None
         self._init_axes()
@@ -73,12 +76,35 @@ class MplWidget(QWidget):
         # Time-domain axis
         self._style_axis(self.ax_wave, "Time-Domain Waveform", "Time (ms)", "Amplitude")
         self.ax_wave.axhline(0.0, color=ZERO_LINE, linewidth=0.9, linestyle="--", zorder=1)
+        (self._ideal_line,) = self.ax_wave.plot(
+            [], [], color=ACCENT_AMBER, linewidth=1.35, linestyle="--", alpha=0.72, zorder=2
+        )
+        self._ideal_line.set_visible(False)
         (self._wave_glow,) = self.ax_wave.plot(
             [], [], color=ACCENT_CYAN, linewidth=5.0, alpha=0.16, zorder=2
         )
         (self._wave_line,) = self.ax_wave.plot(
             [], [], color=ACCENT_CYAN, linewidth=2.0, zorder=3
         )
+        self._error_badge = self.ax_wave.text(
+            0.985,
+            0.955,
+            "",
+            transform=self.ax_wave.transAxes,
+            ha="right",
+            va="top",
+            fontsize=8,
+            color=ACCENT_AMBER,
+            family="monospace",
+            bbox=dict(
+                boxstyle="round,pad=0.35",
+                facecolor=BG_CARD,
+                edgecolor=SPINE_COLOR,
+                alpha=0.90,
+            ),
+            zorder=5,
+        )
+        self._error_badge.set_visible(False)
 
         # Harmonic spectrum axis — pre-allocate bar patches once for fast updates
         self._style_axis(self.ax_spec, "Harmonic Coefficients", "Harmonic (n)", "Coefficient")
@@ -126,12 +152,34 @@ class MplWidget(QWidget):
         sine_coef,
         cos_coef,
         freq_hz,
+        ideal_signal=None,
+        rms_error=None,
+        energy_pct=None,
     ):
         t_ms = t_seconds * 1000.0
 
         # --- Update Time-Domain Waveform ---
         self._wave_glow.set_data(t_ms, signal)
         self._wave_line.set_data(t_ms, signal)
+
+        if ideal_signal is not None:
+            plot_ideal = ideal_signal.copy()
+            # Mask jump discontinuities so dashed line breaks cleanly at vertical edges
+            if len(plot_ideal) > 1:
+                jumps = np.abs(np.diff(plot_ideal)) > 0.75
+                plot_ideal[1:][jumps] = np.nan
+            self._ideal_line.set_data(t_ms, plot_ideal)
+            self._ideal_line.set_visible(True)
+            if rms_error is not None and energy_pct is not None:
+                self._error_badge.set_text(
+                    f"--- Ideal  |  RMS err: {rms_error:.4f}  ·  Energy: {energy_pct:.1f}%"
+                )
+                self._error_badge.set_visible(True)
+            else:
+                self._error_badge.set_visible(False)
+        else:
+            self._ideal_line.set_visible(False)
+            self._error_badge.set_visible(False)
 
         if self._wave_fill is not None:
             self._wave_fill.remove()
