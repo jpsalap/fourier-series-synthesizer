@@ -5,6 +5,8 @@ import numpy as np
 from PySide6.QtWidgets import QSizePolicy, QVBoxLayout, QWidget
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
+from matplotlib.lines import Line2D
+from matplotlib.patches import Patch
 
 
 BG_CARD = "#161b22"
@@ -41,7 +43,7 @@ class MplWidget(QWidget):
         self.ax_wave = self.figure.add_subplot(gs[0, 0])
         self.ax_spec = self.figure.add_subplot(gs[0, 1])
         self.ax_phase = self.ax_spec.twinx()
-        self.figure.subplots_adjust(left=0.065, right=0.975, top=0.86, bottom=0.17)
+        self.figure.subplots_adjust(left=0.065, right=0.975, top=0.85, bottom=0.22)
 
         # Backwards-compatible alias
         self.canvas.axes = self.ax_wave
@@ -204,37 +206,44 @@ class MplWidget(QWidget):
             self._spec_legend = None
 
         if mode == "signed":
-            handles = [self._sin_bars, self._cos_bars]
-            labels = [r"Sine ($b_n$)", r"Cosine ($a_n$)"]
+            handles = [
+                Patch(facecolor=ACCENT_CYAN, edgecolor="none", label=r"Sine ($b_n$)"),
+                Patch(facecolor=ACCENT_VIOLET, edgecolor="none", label=r"Cosine ($a_n$)"),
+            ]
         elif mode == "mag_phase":
-            handles = [self._mag_bars, self._phase_line]
-            labels = [r"Mag ($|c_n|$)", r"Phase ($\phi_n$)"]
+            handles = [
+                Patch(facecolor=ACCENT_EMERALD, edgecolor="none", label=r"Mag ($|c_n|$)"),
+                Line2D(
+                    [], [], color=ACCENT_AMBER, marker="o", markersize=4.5,
+                    linestyle="none", label=r"Phase ($\phi_n$)",
+                ),
+            ]
         else:
-            handles = [self._db_bars]
-            labels = ["Magnitude (dB)"]
+            handles = [
+                Patch(facecolor=ACCENT_CYAN, edgecolor="none", label="Level (dB)"),
+            ]
 
         self._spec_legend = self.ax_spec.legend(
-            handles,
-            labels,
-            loc="upper right",
-            frameon=True,
-            facecolor=BG_CARD,
-            edgecolor=SPINE_COLOR,
+            handles=handles,
+            loc="lower right",
+            bbox_to_anchor=(1.0, 1.02),
+            ncol=len(handles),
+            frameon=False,
             fontsize=8,
             labelcolor=TEXT_PRIMARY,
-            borderpad=0.4,
-            handlelength=1.2,
+            borderpad=0.2,
+            handlelength=1.0,
+            columnspacing=1.0,
         )
-        self._spec_legend.get_frame().set_alpha(0.92)
 
     def set_spectrum_mode(self, mode: str):
         if mode not in ("signed", "mag_phase", "db") or mode == self._spectrum_mode:
             return
         self._spectrum_mode = mode
         if mode == "mag_phase":
-            self.figure.subplots_adjust(left=0.065, right=0.92, top=0.86, bottom=0.17)
+            self.figure.subplots_adjust(left=0.065, right=0.92, top=0.85, bottom=0.22)
         else:
-            self.figure.subplots_adjust(left=0.065, right=0.975, top=0.86, bottom=0.17)
+            self.figure.subplots_adjust(left=0.065, right=0.975, top=0.85, bottom=0.22)
         self._rebuild_legend(mode)
 
     def update_plots(

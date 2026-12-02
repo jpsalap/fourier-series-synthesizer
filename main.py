@@ -767,7 +767,7 @@ class FourierSynthWindow(QMainWindow):
         self.spec_mode_buttons = {}
         for mode_key, label in (
             ("signed", "Signed"),
-            ("mag_phase", "Mag & Phase"),
+            ("mag_phase", "Mag && Phase"),
             ("db", "Log (dB)"),
         ):
             btn = QPushButton(label)

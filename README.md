@@ -1,6 +1,6 @@
 # Fourier Series Synthesizer
 
-An interactive desktop application built with **PySide6 (Qt 6)**, **Matplotlib**, **NumPy**, and **sounddevice** for visualizing periodic waveforms from their Fourier series expansion and listening to the synthesized audio in real time.
+An interactive desktop application built with **PySide6 (Qt 6)**, **Matplotlib**, **NumPy**, and **sounddevice** for visualizing periodic waveforms from their Fourier series expansion, exploring rotating phasors (epicycles), and playing the synthesized audio live.
 
 ![Fourier Series Synthesizer UI](assets/screenshot.png)
 
@@ -12,11 +12,22 @@ $$f(t) = a_0 + \sum_{n=1}^{N} \Big[ a_n \cos(n \omega_0 t) + b_n \sin(n \omega_0
 
 ## Features
 
-- **Dual Real-Time Plots:** Dark-themed Matplotlib canvas displaying both the **time-domain waveform** (in milliseconds) and the **signed harmonic coefficient spectrum** ($b_n$ in cyan, $a_n$ in violet).
-- **200-Harmonic Mixer:** Separate **Sine ($b_n$)** and **Cosine ($a_n$)** fader banks organized in 10-channel pages (`n = 1–10` through `91–100`) with live numeric readouts, harmonic frequency tooltips, per-bank zeroing, and double-click-to-reset sliders.
-- **Built-In Waveform Presets:** One-click presets for **Sine**, **Cosine**, **Triangle**, **Sawtooth**, and **Square** waves, paired with a **Terms ($N$)** truncation control (`1–100`) to inspect convergence and the Gibbs phenomenon.
-- **Shaping & Display Controls:** Adjustable fundamental frequency ($55\text{–}2000\text{ Hz}$) with automatic musical note detection (e.g., `440.0 Hz · A4`), DC offset ($a_0$), and visible period count (`1–6` cycles).
-- **Non-Blocking Audio Engine:** Direct 44.1 kHz synthesis with Nyquist band-limiting (prevents aliasing on high harmonics), automatic peak protection, and 15 ms cosine fade-in/fade-out ramps to eliminate clicks.
+- **Dual Real-Time Plots & 3 Spectrum Modes:**
+  - **Time-Domain Waveform** with optional **Ideal Target Overlay** and live **RMS Error / % Energy Captured** convergence metrics.
+  - Switchable **Spectrum** views: **Signed ($a_n, b_n$)**, **Magnitude & Phase ($|c_n|, \phi_n$)** with twin phase axis, and **Log Magnitude (dB)** down to `-60 dB`.
+- **60 FPS Animated Epicycles View:** Native `QPainter` rotating-phasor visualization chaining active Fourier circles tip-to-tail with a glowing projection tether, live scrolling waveform trail, and **Pause**, **Speed (`0.1x–4.0x`)**, and **Circles (`1–50`)** controls.
+- **200-Harmonic Mixer & Sound-Design Tools:**
+  - Separate **Sine ($b_n$)** and **Cosine ($a_n$)** 10-channel fader banks (`n = 1–10` through `91–100`) with live numeric readouts, harmonic frequency tooltips, per-bank zeroing, and double-click-to-reset faders.
+  - One-click **Sculpt** actions: **Odd Only**, **Even Only**, **Randomize** ($1/n^{1.15}$-weighted musical timbres), and **Normalize**.
+- **Built-In Waveform Presets:** **Sine**, **Cosine**, **Triangle**, **Sawtooth**, and **Square** with configurable **Terms ($N$)** truncation (`1–100`), **DC ($a_0$)** offset, and **Cycles (`1–6`)**.
+- **Live Phase-Continuous Audio & Playable Piano:**
+  - Streaming `sounddevice.OutputStream` using Chebyshev recurrence with Nyquist band-limiting, automatic sample-rate detection, and 15 ms anti-click fade ramps — drag faders, change frequency, or toggle **∞ Loop** to morph sound live (`Space` to Play/Stop).
+  - Toggleable **2-Octave Playable Piano** (`C2–C6`) with click-drag glissando and QWERTY keyboard support (`A W S E D F T G Y H U J K`).
+- **WAV Export & JSON Patches:** Export 16-bit PCM `.wav` audio files and save/load custom harmonic patches as human-readable `.json` files (zero extra dependencies).
+
+### Animated Epicycles View
+
+![Fourier Epicycles View](assets/epicycles.png)
 
 ## Built-In Presets
 
@@ -60,20 +71,24 @@ pip install -r requirements.txt
 python main.py
 ```
 
-- Click any **Preset** button and adjust **Terms (N)** to watch how adding harmonics shapes the waveform and its timbre.
-- Drag any **Sine ($b_n$)** or **Cosine ($a_n$)** fader to sculpt custom waveforms; **double-click** any fader to reset it to `0.00`.
-- Use the `◀` / dropdown / `▶` controls to page through harmonics `1–100`.
-- Adjust **Freq**, **Dur**, and **Vol**, then click **Play** to hear the synthesized signal.
+- Click any **Preset** and sweep **Terms (N)** with **Ideal** enabled to watch the Fourier approximation converge and RMS error drop.
+- Switch the **View** toggle to **Epicycles** to see the rotating phasor circles trace your waveform in real time.
+- Enable **∞ Loop** (or press `Space`) and drag faders or use **Odd Only / Even Only / Randomize** to hear timbral changes live.
+- Click **♪ Piano** to play melodies across 2 octaves with your mouse or keyboard (`A–K`).
+- Use **Save Patch / Load Patch** (`.json`) and **Export WAV** (`.wav`) to store patches or export synthesized tones.
 
 ## Project Structure
 
 ```text
 .
-├── main.py            # PySide6 GUI, vectorized Fourier synthesis, and audio engine
-├── mplwidget.py       # Dark-themed dual Matplotlib canvas (waveform + harmonic spectrum)
+├── main.py            # PySide6 GUI, Chebyshev audio engine, presets, WAV/JSON I/O
+├── mplwidget.py       # Dark-themed dual Matplotlib canvas (waveform + 3 spectrum modes)
+├── epicycles.py       # 60 FPS QPainter rotating-phasor (epicycles) visualization
+├── piano.py           # 2-octave playable piano strip with glissando & keyboard input
 ├── requirements.txt   # Minimal Python dependencies
 ├── assets/
-│   └── screenshot.png # Application preview
+│   ├── screenshot.png # Main UI preview (waveform, Mag & Phase, piano)
+│   └── epicycles.png  # Epicycles view preview
 └── LICENSE            # MIT License
 ```
 
