@@ -230,6 +230,27 @@ QPushButton.toggleBtn:checked {{
     border: 1px solid #38bdf8;
 }}
 
+QPushButton.segBtn {{
+    background-color: #0d1117;
+    color: #8b949e;
+    border: 1px solid #262c36;
+    border-radius: 6px;
+    padding: 3px 10px;
+    font-size: 11px;
+    font-weight: 600;
+}}
+
+QPushButton.segBtn:hover {{
+    color: #e6edf3;
+    border-color: #484f58;
+}}
+
+QPushButton.segBtn:checked {{
+    background-color: #132a3a;
+    color: #38bdf8;
+    border: 1px solid #38bdf8;
+}}
+
 QSpinBox:disabled, QDoubleSpinBox:disabled {{
     color: #484f58;
     background-color: #12161d;
@@ -698,9 +719,37 @@ class FourierSynthWindow(QMainWindow):
         plot_card = QFrame()
         plot_card.setProperty("class", "card")
         plot_layout = QVBoxLayout(plot_card)
-        plot_layout.setContentsMargins(12, 10, 12, 10)
+        plot_layout.setContentsMargins(12, 8, 12, 8)
+        plot_layout.setSpacing(6)
+
+        plot_header = QHBoxLayout()
+        plot_header.setSpacing(6)
+        plot_header.addStretch(1)
+
+        spec_lbl = QLabel("Spectrum")
+        spec_lbl.setProperty("class", "muted")
+        plot_header.addWidget(spec_lbl)
+
+        self.spec_mode_buttons = {}
+        for mode_key, label in (
+            ("signed", "Signed"),
+            ("mag_phase", "Mag & Phase"),
+            ("db", "Log (dB)"),
+        ):
+            btn = QPushButton(label)
+            btn.setCheckable(True)
+            btn.setChecked(mode_key == "signed")
+            btn.setProperty("class", "segBtn")
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _checked, m=mode_key: self._on_spectrum_mode_changed(m))
+            plot_header.addWidget(btn)
+            self.spec_mode_buttons[mode_key] = btn
+
+        plot_layout.addLayout(plot_header)
+
         self.mpl_widget = MplWidget()
-        plot_layout.addWidget(self.mpl_widget)
+        plot_layout.addWidget(self.mpl_widget, 1)
         splitter.addWidget(plot_card)
 
         # Harmonic mixer panels
@@ -1107,6 +1156,14 @@ class FourierSynthWindow(QMainWindow):
 
     def _on_ideal_toggled(self, checked: bool):
         self.show_ideal = bool(checked)
+        self._synthesize_and_render()
+
+    def _on_spectrum_mode_changed(self, mode: str):
+        for key, btn in self.spec_mode_buttons.items():
+            btn.blockSignals(True)
+            btn.setChecked(key == mode)
+            btn.blockSignals(False)
+        self.mpl_widget.set_spectrum_mode(mode)
         self._synthesize_and_render()
 
     # ------------------------------------------------------------------
