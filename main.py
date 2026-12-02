@@ -752,9 +752,38 @@ class FourierSynthWindow(QMainWindow):
         plot_layout.addWidget(self.mpl_widget, 1)
         splitter.addWidget(plot_card)
 
-        # Harmonic mixer panels
-        mixer_container = QWidget()
-        mixer_layout = QHBoxLayout(mixer_container)
+        # Harmonic mixer area (slim tools row + Sine/Cosine cards)
+        mixer_wrapper = QWidget()
+        mixer_outer = QVBoxLayout(mixer_wrapper)
+        mixer_outer.setContentsMargins(0, 0, 0, 0)
+        mixer_outer.setSpacing(8)
+
+        self.tools_bar = QHBoxLayout()
+        self.tools_bar.setContentsMargins(2, 0, 2, 0)
+        self.tools_bar.setSpacing(6)
+
+        sculpt_lbl = QLabel("Sculpt")
+        sculpt_lbl.setProperty("class", "muted")
+        self.tools_bar.addWidget(sculpt_lbl)
+
+        for label, tooltip, handler in (
+            ("Odd Only", "Keep only odd harmonics (n = 1, 3, 5, ...)", self.keep_odd_harmonics),
+            ("Even Only", "Keep only even harmonics (n = 2, 4, 6, ...)", self.keep_even_harmonics),
+            ("Randomize", "Generate a musical 1/n-weighted random harmonic timbre", self.randomize_harmonics),
+            ("Normalize", "Scale harmonics proportionally for unit peak amplitude", self.normalize_harmonics),
+        ):
+            btn = QPushButton(label)
+            btn.setProperty("class", "subtleBtn")
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setToolTip(tooltip)
+            btn.clicked.connect(handler)
+            self.tools_bar.addWidget(btn)
+
+        self.tools_bar.addStretch(1)
+        mixer_outer.addLayout(self.tools_bar)
+
+        mixer_layout = QHBoxLayout()
         mixer_layout.setContentsMargins(0, 0, 0, 0)
         mixer_layout.setSpacing(12)
 
@@ -780,7 +809,8 @@ class FourierSynthWindow(QMainWindow):
 
         mixer_layout.addWidget(self.sine_bank, 1)
         mixer_layout.addWidget(self.cos_bank, 1)
-        splitter.addWidget(mixer_container)
+        mixer_outer.addLayout(mixer_layout, 1)
+        splitter.addWidget(mixer_wrapper)
 
         splitter.setStretchFactor(0, 5)
         splitter.setStretchFactor(1, 4)
@@ -1079,6 +1109,76 @@ class FourierSynthWindow(QMainWindow):
         self.dc_spin.blockSignals(True)
         self.dc_spin.setValue(0.0)
         self.dc_spin.blockSignals(False)
+        self._set_active_preset_ui(None)
+        self.sine_bank.sync_from_array(self.sine_coef)
+        self.cos_bank.sync_from_array(self.cos_coef)
+        self._synthesize_and_render()
+
+    def keep_odd_harmonics(self):
+        self.sine_coef[1::2] = 0.0
+        self.cos_coef[1::2] = 0.0
+        self._set_active_preset_ui(None)
+        self.sine_bank.sync_from_array(self.sine_coef)
+        self.cos_bank.sync_from_array(self.cos_coef)
+        self._synthesize_and_render()
+
+    def keep_even_harmonics(self):
+        self.sine_coef[0::2] = 0.0
+        self.cos_coef[0::2] = 0.0
+        self._set_active_preset_ui(None)
+        self.sine_bank.sync_from_array(self.sine_coef)
+        self.cos_bank.sync_from_array(self.cos_coef)
+        self._synthesize_and_render()
+
+    def randomize_harmonics(self):
+        rng = np.random.default_rng()
+        self.sine_coef.fill(0.0)
+        self.cos_coef.fill(0.0)
+        self.dc_offset = 0.0
+        self.dc_spin.blockSignals(True)
+        self.dc_spin.setValue(0.0)
+        self.dc_spin.blockSignals(False)
+
+        limit = min(20, max(6, self.preset_harmonics))
+        n = np.arange(1, limit + 1, dtype=np.float64)
+        rolloff = 1.0 / (n ** 1.15)
+
+        sin_vals = rng.uniform(-1.0, 1.0, size=limit) * rolloff
+        cos_vals = rng.uniform(-1.0, 1.0, size=limit) * rolloff
+
+        # Keep upper harmonics moderately sparse for cleaner musical timbres
+        if limit > 1:
+            sin_vals[1:] *= rng.random(limit - 1) < 0.55
+            cos_vals[1:] *= rng.random(limit - 1) < 0.45
+
+        # Ensure a clear audible fundamental
+        sin_vals[0] = float(rng.choice([-1.0, 1.0]) * rng.uniform(0.55, 0.90))
+
+        self.sine_coef[:limit] = np.round(np.clip(sin_vals, -1.0, 1.0), 2)
+        self.cos_coef[:limit] = np.round(np.clip(cos_vals, -1.0, 1.0), 2)
+
+        self._set_active_preset_ui(None)
+        self.sine_bank.sync_from_array(self.sine_coef)
+        self.cos_bank.sync_from_array(self.cos_coef)
+        self._synthesize_and_render()
+
+    def normalize_harmonics(self):
+        max_coef = float(
+            max(np.max(np.abs(self.sine_coef)), np.max(np.abs(self.cos_coef)))
+        )
+        if max_coef <= ACTIVE_EPS:
+            self.status_bar.showMessage("Nothing to normalize — all harmonics are 0.", 3000)
+            return
+
+        ac_signal = self.signal - self.dc_offset if len(self.signal) else self.signal
+        ac_peak = float(np.max(np.abs(ac_signal))) if len(ac_signal) else max_coef
+        if ac_peak <= ACTIVE_EPS:
+            return
+
+        # Scale toward unit waveform peak while preserving ratios within [-1, 1] faders
+        scale = min(1.0 / ac_peak, 1.0 / max_coef)
+        self.sine_coef *= scale
+        self.cos_coef *= scale
         self._set_active_preset_ui(None)
         self.sine_bank.sync_from_array(self.sine_coef)
         self.cos_bank.sync_from_array(self.cos_coef)
