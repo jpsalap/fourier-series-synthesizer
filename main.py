@@ -37,6 +37,9 @@ from piano import PianoStripWidget
 NUM_HARMONICS = 100
 BANK_SIZE = 10
 DEFAULT_AUDIO_SAMPLE_RATE = 44100
+WAVETABLE_SIZE = 8192
+AUDIO_BLOCKSIZE = 1024
+AUDIO_LATENCY_SEC = 0.06
 MIN_FREQ_HZ = 55.0
 MAX_FREQ_HZ = 2200.0  # Covers full piano range up to C7 (2093.0 Hz)
 
@@ -121,6 +124,50 @@ def render_harmonics_block(
             s_prev, s_curr = s_curr, s_next
 
     return out
+
+
+def build_bandlimited_wavetable(
+    sine_coef: np.ndarray,
+    cos_coef: np.ndarray,
+    freq_hz: float,
+    sample_rate: float,
+) -> np.ndarray:
+    """Build a peak-safe single-period band-limited wavetable (+1 guard sample) via irfft."""
+    table_ext = np.zeros(WAVETABLE_SIZE + 1, dtype=np.float64)
+    if freq_hz <= 0 or sample_rate <= 0:
+        return table_ext
+
+    nyquist = sample_rate * 0.5
+    max_audible = min(NUM_HARMONICS, int(np.floor((nyquist - 1e-6) / freq_hz)))
+    if max_audible < 1:
+        return table_ext
+
+    a = cos_coef[:max_audible]
+    b = sine_coef[:max_audible]
+    if not (np.any(np.abs(a) > ACTIVE_EPS) or np.any(np.abs(b) > ACTIVE_EPS)):
+        return table_ext
+
+    spec = np.zeros(WAVETABLE_SIZE // 2 + 1, dtype=np.complex128)
+    # irfft(X, n=L)[k] = (2/L) * Re(sum X[n] e^{i n theta_k})
+    # X[n] = (L/2) * (a_n - 1j * b_n) reproduces a_n*cos(n*theta) + b_n*sin(n*theta) exactly
+    spec[1 : max_audible + 1] = (WAVETABLE_SIZE * 0.5) * (a - 1j * b)
+    table = np.fft.irfft(spec, n=WAVETABLE_SIZE)
+
+    peak = float(np.max(np.abs(table)))
+    if peak > 1.0:
+        table = table / peak
+
+    table_ext[:WAVETABLE_SIZE] = table
+    table_ext[WAVETABLE_SIZE] = table[0]
+    return table_ext
+
+
+def sample_wavetable(table_ext: np.ndarray, phases_1: np.ndarray) -> np.ndarray:
+    """Fast vectorized linear interpolation from a periodic wavetable."""
+    pos = (phases_1 * (WAVETABLE_SIZE / (2.0 * np.pi))) % WAVETABLE_SIZE
+    idx = pos.astype(np.intp)
+    frac = pos - idx
+    return table_ext[idx] + frac * (table_ext[idx + 1] - table_ext[idx])
 
 
 UI_FONT = (
@@ -685,6 +732,7 @@ class FourierSynthWindow(QMainWindow):
         self._piano_playing = False
         self._playback_gen = 0
         self._finished_gen = -1
+        self._audio_underflows = 0
         self._audio_stream = None
         self._audio_sample_rate = self._detect_sample_rate()
         self._audio_phase = 0.0
@@ -693,18 +741,24 @@ class FourierSynthWindow(QMainWindow):
         self._audio_fade_len = 0
         self._audio_looping = False
         self._audio_fadeout_pos = -1
-        self._audio_params = (
-            self.freq,
-            self.volume,
-            1.0,
-            self.sine_coef.copy(),
-            self.cos_coef.copy(),
-        )
+
+        empty_table = np.zeros(WAVETABLE_SIZE + 1, dtype=np.float64)
+        self._audio_params = (self.freq, self.volume, empty_table)
+        self._cb_prev_freq = self.freq
+        self._cb_prev_vol = self.volume
+        self._cb_prev_table = empty_table
 
         # Lightweight main-thread watcher so PortAudio threads never call Qt directly
         self._stream_watch_timer = QTimer(self)
         self._stream_watch_timer.setInterval(40)
         self._stream_watch_timer.timeout.connect(self._poll_audio_stream)
+
+        # Leading + trailing throttle (~30 FPS) so rapid slider drags don't starve the GIL
+        self._render_pending = False
+        self._render_cooldown_timer = QTimer(self)
+        self._render_cooldown_timer.setSingleShot(True)
+        self._render_cooldown_timer.setInterval(33)
+        self._render_cooldown_timer.timeout.connect(self._flush_deferred_render)
 
         self._build_ui()
         self._space_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Space), self)
@@ -1131,25 +1185,43 @@ class FourierSynthWindow(QMainWindow):
         self._sin_basis = np.sin(phase)
         self._cos_basis = np.cos(phase)
 
-    def _publish_audio_params(self):
-        ac_signal = self.signal - self.dc_offset if len(self.signal) else self.signal
-        ac_peak = float(np.max(np.abs(ac_signal))) if len(ac_signal) else 0.0
-        norm_scale = 1.0 / max(1.0, ac_peak)
-        self._audio_params = (
-            self.freq,
-            self.volume,
-            norm_scale,
-            self.sine_coef.copy(),
-            self.cos_coef.copy(),
-        )
+    def _publish_audio_params(self, rebuild_table: bool = True):
+        if rebuild_table:
+            table = build_bandlimited_wavetable(
+                self.sine_coef, self.cos_coef, self.freq, self._audio_sample_rate
+            )
+        else:
+            table = self._audio_params[2]
+        self._audio_params = (self.freq, self.volume, table)
+
+    def _schedule_render(self):
+        """Publish audio immediately, and throttle heavy Matplotlib redraws to ~30 FPS."""
+        self._publish_audio_params(rebuild_table=True)
+        if not self._render_cooldown_timer.isActive():
+            self._render_pending = False
+            self._render_visuals()
+            self._render_cooldown_timer.start()
+        else:
+            self._render_pending = True
+
+    def _flush_deferred_render(self):
+        if self._render_pending:
+            self._render_pending = False
+            self._render_visuals()
+            self._render_cooldown_timer.start()
 
     def _synthesize_and_render(self):
+        self._render_pending = False
+        self._render_cooldown_timer.stop()
+        self._publish_audio_params(rebuild_table=True)
+        self._render_visuals()
+
+    def _render_visuals(self):
         self.signal = (
             self.dc_offset
             + self.sine_coef @ self._sin_basis
             + self.cos_coef @ self._cos_basis
         )
-        self._publish_audio_params()
 
         ideal_sig = None
         rms_err = None
@@ -1284,6 +1356,14 @@ class FourierSynthWindow(QMainWindow):
         self._synthesize_and_render()
 
     def normalize_harmonics(self):
+        if self._render_pending:
+            self._render_pending = False
+            self._render_cooldown_timer.stop()
+            self.signal = (
+                self.dc_offset
+                + self.sine_coef @ self._sin_basis
+                + self.cos_coef @ self._cos_basis
+            )
         max_coef = float(
             max(np.max(np.abs(self.sine_coef)), np.max(np.abs(self.cos_coef)))
         )
@@ -1471,12 +1551,12 @@ class FourierSynthWindow(QMainWindow):
     def _on_sine_coef_changed(self, harmonic_idx: int, value: float):
         self.sine_coef[harmonic_idx] = value
         self._set_active_preset_ui(None)
-        self._synthesize_and_render()
+        self._schedule_render()
 
     def _on_cos_coef_changed(self, harmonic_idx: int, value: float):
         self.cos_coef[harmonic_idx] = value
         self._set_active_preset_ui(None)
-        self._synthesize_and_render()
+        self._schedule_render()
 
     def _on_bank_changed(self, _bank_start: int):
         self.sine_bank.sync_from_array(self.sine_coef)
@@ -1500,7 +1580,7 @@ class FourierSynthWindow(QMainWindow):
         self.sine_bank.set_frequency(self.freq)
         self.cos_bank.set_frequency(self.freq)
         self._rebuild_time_basis()
-        self._synthesize_and_render()
+        self._schedule_render()
 
     def _on_duration_changed(self, value: float):
         self.duration = float(value)
@@ -1517,7 +1597,7 @@ class FourierSynthWindow(QMainWindow):
 
     def _on_volume_changed(self, raw_value: int):
         self.volume = raw_value / 100.0
-        self._publish_audio_params()
+        self._publish_audio_params(rebuild_table=False)
         self._update_status_bar()
 
     def _on_dc_changed(self, value: float):
@@ -1647,7 +1727,10 @@ class FourierSynthWindow(QMainWindow):
 
         return np.clip(audio * self.volume * 0.85, -1.0, 1.0).astype(np.float32)
 
-    def _audio_callback(self, outdata, frames, _time_info, _status):
+    def _audio_callback(self, outdata, frames, _time_info, status):
+        if status and getattr(status, "output_underflow", False):
+            self._audio_underflows += 1
+
         fade_len = self._audio_fade_len
         looping = self._audio_looping
         fadeout_pos = self._audio_fadeout_pos
@@ -1667,15 +1750,45 @@ class FourierSynthWindow(QMainWindow):
         else:
             n_render = frames
 
-        freq, volume, norm_scale, s_coef, c_coef = self._audio_params
+        target_freq, target_vol, target_table = self._audio_params
+        prev_freq = self._cb_prev_freq
+        prev_vol = self._cb_prev_vol
+        prev_table = self._cb_prev_table
         sr = self._audio_sample_rate
 
-        step = 2.0 * np.pi * freq / sr
-        phases_1 = self._audio_phase + step * np.arange(n_render, dtype=np.float64)
-        self._audio_phase = float((self._audio_phase + step * n_render) % (2.0 * np.pi))
+        # Smooth phase-continuous frequency ramp when pitch changes mid-stream
+        if abs(target_freq - prev_freq) > 1e-6 and n_render > 1:
+            alpha_f = np.linspace(0.0, 1.0, n_render, endpoint=False, dtype=np.float64)
+            inst_steps = (2.0 * np.pi / sr) * (prev_freq + alpha_f * (target_freq - prev_freq))
+            cum = np.empty(n_render, dtype=np.float64)
+            cum[0] = 0.0
+            np.cumsum(inst_steps[:-1], out=cum[1:])
+            phases_1 = self._audio_phase + cum
+            self._audio_phase = float((self._audio_phase + cum[-1] + inst_steps[-1]) % (2.0 * np.pi))
+        else:
+            step = 2.0 * np.pi * target_freq / sr
+            phases_1 = self._audio_phase + step * np.arange(n_render, dtype=np.float64)
+            self._audio_phase = float((self._audio_phase + step * n_render) % (2.0 * np.pi))
 
-        block = render_harmonics_block(phases_1, freq, s_coef, c_coef, sr)
-        block *= norm_scale * volume * 0.85
+        # Smooth per-block crossfade when wavetable or volume changed (eliminates zipper noise)
+        table_changed = target_table is not prev_table
+        vol_changed = abs(target_vol - prev_vol) > 1e-6
+
+        if table_changed and n_render > 1:
+            alpha = np.linspace(0.0, 1.0, n_render, endpoint=False, dtype=np.float64)
+            old_sig = sample_wavetable(prev_table, phases_1) * prev_vol
+            new_sig = sample_wavetable(target_table, phases_1) * target_vol
+            block = (old_sig + alpha * (new_sig - old_sig)) * 0.85
+        elif vol_changed and n_render > 1:
+            alpha = np.linspace(0.0, 1.0, n_render, endpoint=False, dtype=np.float64)
+            gain = (prev_vol + alpha * (target_vol - prev_vol)) * 0.85
+            block = sample_wavetable(target_table, phases_1) * gain
+        else:
+            block = sample_wavetable(target_table, phases_1) * (target_vol * 0.85)
+
+        self._cb_prev_freq = target_freq
+        self._cb_prev_vol = target_vol
+        self._cb_prev_table = target_table
 
         # Apply smooth 15 ms cosine fade-in / fade-out across block boundaries
         if fade_len > 1:
@@ -1725,19 +1838,23 @@ class FourierSynthWindow(QMainWindow):
             total = max(1, int(round(self.duration * sr)))
             self._playback_gen += 1
             gen = self._playback_gen
+            self._audio_underflows = 0
             self._audio_phase = 0.0
             self._audio_cursor = 0
             self._audio_total_samples = total
             self._audio_fade_len = min(int(0.015 * sr), max(2, total // 4))
             self._audio_looping = bool(self.loop_audio or force_loop)
             self._audio_fadeout_pos = -1
-            self._publish_audio_params()
+            self._publish_audio_params(rebuild_table=True)
+            self._cb_prev_freq, self._cb_prev_vol, self._cb_prev_table = self._audio_params
 
             def _mark_finished(g=gen):
                 self._finished_gen = g
 
             self._audio_stream = sd.OutputStream(
                 samplerate=sr,
+                blocksize=AUDIO_BLOCKSIZE,
+                latency=AUDIO_LATENCY_SEC,
                 channels=1,
                 dtype="float32",
                 callback=self._audio_callback,
