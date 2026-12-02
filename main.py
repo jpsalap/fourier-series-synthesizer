@@ -1,4 +1,7 @@
+import json
 import sys
+import wave
+from pathlib import Path
 import numpy as np
 import sounddevice as sd
 
@@ -8,6 +11,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
     QDoubleSpinBox,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -781,6 +785,24 @@ class FourierSynthWindow(QMainWindow):
             self.tools_bar.addWidget(btn)
 
         self.tools_bar.addStretch(1)
+
+        file_lbl = QLabel("File")
+        file_lbl.setProperty("class", "muted")
+        self.tools_bar.addWidget(file_lbl)
+
+        for label, tooltip, handler in (
+            ("Load Patch", "Load harmonic coefficients and settings from a JSON patch", self.load_patch_dialog),
+            ("Save Patch", "Save current harmonic coefficients and settings to a JSON patch", self.save_patch_dialog),
+            ("Export WAV", "Render and save the current waveform as a 16-bit PCM WAV file", self.export_wav_dialog),
+        ):
+            btn = QPushButton(label)
+            btn.setProperty("class", "subtleBtn")
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setToolTip(tooltip)
+            btn.clicked.connect(handler)
+            self.tools_bar.addWidget(btn)
+
         mixer_outer.addLayout(self.tools_bar)
 
         mixer_layout = QHBoxLayout()
@@ -1183,6 +1205,159 @@ class FourierSynthWindow(QMainWindow):
         self.sine_bank.sync_from_array(self.sine_coef)
         self.cos_bank.sync_from_array(self.cos_coef)
         self._synthesize_and_render()
+
+    # ------------------------------------------------------------------
+    # WAV Export & JSON Patch Save / Load
+    # ------------------------------------------------------------------
+    def export_wav_to_path(self, path: str | Path) -> Path:
+        reason = self._preflight_audio_check()
+        if reason is not None:
+            raise ValueError(reason)
+
+        out_path = Path(path)
+        audio = self._synthesize_audio()
+        pcm16 = np.clip(np.round(audio * 32767.0), -32768, 32767).astype("<i2")
+
+        with wave.open(str(out_path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(int(self._audio_sample_rate))
+            wf.writeframes(pcm16.tobytes())
+
+        return out_path
+
+    def export_wav_dialog(self):
+        reason = self._preflight_audio_check()
+        if reason is not None:
+            self.status_bar.showMessage(reason, 4000)
+            return
+
+        default_name = f"fourier_{int(round(self.freq))}Hz.wav"
+        file_path, _ = QFileDialog.getSaveFileName(
+            self, "Export Synthesized Audio", default_name, "WAV Audio (*.wav)"
+        )
+        if not file_path:
+            return
+        if not file_path.lower().endswith(".wav"):
+            file_path += ".wav"
+
+        try:
+            saved = self.export_wav_to_path(file_path)
+            self.status_bar.showMessage(
+                f"Exported {saved.name} ({self.duration:g} s @ {self._audio_sample_rate} Hz, 16-bit PCM)",
+                5000,
+            )
+        except Exception as exc:
+            self.status_bar.showMessage(f"WAV export failed: {exc}", 5000)
+
+    def save_patch_to_path(self, path: str | Path) -> Path:
+        out_path = Path(path)
+        payload = {
+            "version": 1,
+            "freq": float(self.freq),
+            "duration": float(self.duration),
+            "cycles": int(self.cycles),
+            "dc_offset": round(float(self.dc_offset), 6),
+            "sine_coef": {
+                str(i + 1): round(float(v), 6)
+                for i, v in enumerate(self.sine_coef)
+                if abs(v) > ACTIVE_EPS
+            },
+            "cos_coef": {
+                str(i + 1): round(float(v), 6)
+                for i, v in enumerate(self.cos_coef)
+                if abs(v) > ACTIVE_EPS
+            },
+        }
+        out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        return out_path
+
+    def save_patch_dialog(self):
+        default_name = f"fourier_patch_{int(round(self.freq))}Hz.json"
+        file_path, _ = QFileDialog.getSaveFileName(
+            self, "Save Harmonic Patch", default_name, "JSON Patch (*.json)"
+        )
+        if not file_path:
+            return
+        if not file_path.lower().endswith(".json"):
+            file_path += ".json"
+
+        try:
+            saved = self.save_patch_to_path(file_path)
+            self.status_bar.showMessage(f"Saved patch to {saved.name}", 4000)
+        except Exception as exc:
+            self.status_bar.showMessage(f"Failed to save patch: {exc}", 5000)
+
+    def load_patch_from_path(self, path: str | Path) -> Path:
+        in_path = Path(path)
+        data = json.loads(in_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("Invalid patch format: expected a JSON object.")
+
+        new_sin = np.zeros(NUM_HARMONICS, dtype=np.float64)
+        new_cos = np.zeros(NUM_HARMONICS, dtype=np.float64)
+
+        def _fill(target: np.ndarray, raw):
+            if isinstance(raw, dict):
+                for k, v in raw.items():
+                    n = int(k)
+                    if 1 <= n <= NUM_HARMONICS:
+                        target[n - 1] = float(np.clip(float(v), -1.0, 1.0))
+            elif isinstance(raw, list):
+                for idx, v in enumerate(raw[:NUM_HARMONICS]):
+                    target[idx] = float(np.clip(float(v), -1.0, 1.0))
+
+        _fill(new_sin, data.get("sine_coef", {}))
+        _fill(new_cos, data.get("cos_coef", {}))
+
+        self.sine_coef = new_sin
+        self.cos_coef = new_cos
+
+        if "freq" in data:
+            self.freq = float(np.clip(float(data["freq"]), 55.0, 2000.0))
+            self.freq_spin.blockSignals(True)
+            self.freq_spin.setValue(self.freq)
+            self.freq_spin.blockSignals(False)
+            self.note_badge.setText(freq_to_note(self.freq))
+            self.sine_bank.set_frequency(self.freq)
+            self.cos_bank.set_frequency(self.freq)
+
+        if "duration" in data:
+            self.duration = float(np.clip(float(data["duration"]), 0.2, 10.0))
+            self.dur_spin.blockSignals(True)
+            self.dur_spin.setValue(self.duration)
+            self.dur_spin.blockSignals(False)
+
+        if "cycles" in data:
+            self.cycles = int(np.clip(int(data["cycles"]), 1, 6))
+            self.cycles_spin.blockSignals(True)
+            self.cycles_spin.setValue(self.cycles)
+            self.cycles_spin.blockSignals(False)
+
+        self.dc_offset = float(np.clip(float(data.get("dc_offset", 0.0)), -1.0, 1.0))
+        self.dc_spin.blockSignals(True)
+        self.dc_spin.setValue(self.dc_offset)
+        self.dc_spin.blockSignals(False)
+
+        self._set_active_preset_ui(None)
+        self._rebuild_time_basis()
+        self.sine_bank.sync_from_array(self.sine_coef)
+        self.cos_bank.sync_from_array(self.cos_coef)
+        self._synthesize_and_render()
+        return in_path
+
+    def load_patch_dialog(self):
+        file_path, _ = QFileDialog.getOpenFileName(
+            self, "Load Harmonic Patch", "", "JSON Patch (*.json)"
+        )
+        if not file_path:
+            return
+
+        try:
+            loaded = self.load_patch_from_path(file_path)
+            self.status_bar.showMessage(f"Loaded patch from {loaded.name}", 4000)
+        except Exception as exc:
+            self.status_bar.showMessage(f"Failed to load patch: {exc}", 5000)
 
     # ------------------------------------------------------------------
     # Event Handlers
