@@ -3,7 +3,7 @@ import numpy as np
 import sounddevice as sd
 
 from PySide6.QtCore import QPointF, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPen
+from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -196,6 +196,24 @@ QPushButton.presetBtn:checked {{
     background-color: #132a3a;
     color: #38bdf8;
     border: 1px solid #38bdf8;
+}}
+
+QPushButton.toggleBtn {{
+    padding: 5px 11px;
+    border-radius: 7px;
+    font-size: 11px;
+}}
+
+QPushButton.toggleBtn:checked {{
+    background-color: #132a3a;
+    color: #38bdf8;
+    border: 1px solid #38bdf8;
+}}
+
+QSpinBox:disabled, QDoubleSpinBox:disabled {{
+    color: #484f58;
+    background-color: #12161d;
+    border-color: #21262d;
 }}
 
 QPushButton#playBtn {{
@@ -608,6 +626,7 @@ class FourierSynthWindow(QMainWindow):
         self._cos_basis = np.empty((NUM_HARMONICS, 0), dtype=np.float64)
 
         # Streaming audio state
+        self.loop_audio = False
         self._is_playing = False
         self._playback_gen = 0
         self._audio_stream = None
@@ -616,6 +635,8 @@ class FourierSynthWindow(QMainWindow):
         self._audio_cursor = 0
         self._audio_total_samples = 0
         self._audio_fade_len = 0
+        self._audio_looping = False
+        self._audio_fadeout_pos = -1
         self._audio_params = (
             self.freq,
             self.volume,
@@ -627,6 +648,8 @@ class FourierSynthWindow(QMainWindow):
         self._playbackEnded.connect(self._on_playback_ended)
 
         self._build_ui()
+        self._space_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Space), self)
+        self._space_shortcut.activated.connect(self.toggle_playback)
         self._rebuild_time_basis()
         self.apply_preset("sine")
 
@@ -744,6 +767,14 @@ class FourierSynthWindow(QMainWindow):
         self.dur_spin.setFixedWidth(72)
         self.dur_spin.valueChanged.connect(self._on_duration_changed)
 
+        self.loop_btn = QPushButton("∞ Loop")
+        self.loop_btn.setCheckable(True)
+        self.loop_btn.setProperty("class", "toggleBtn")
+        self.loop_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.loop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.loop_btn.setToolTip("Play continuously while shaping harmonics")
+        self.loop_btn.toggled.connect(self._on_loop_toggled)
+
         vol_lbl = QLabel("Vol")
         vol_lbl.setProperty("class", "muted")
         self.vol_slider = QSlider(Qt.Orientation.Horizontal)
@@ -756,7 +787,9 @@ class FourierSynthWindow(QMainWindow):
         self.play_btn = QPushButton("▶  Play")
         self.play_btn.setObjectName("playBtn")
         self.play_btn.setProperty("playing", False)
+        self.play_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.play_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.play_btn.setToolTip("Play or stop audio (Space)")
         self.play_btn.clicked.connect(self.toggle_playback)
 
         for widget in (
@@ -765,6 +798,7 @@ class FourierSynthWindow(QMainWindow):
             self.note_badge,
             dur_lbl,
             self.dur_spin,
+            self.loop_btn,
             vol_lbl,
             self.vol_slider,
             self.play_btn,
@@ -983,6 +1017,16 @@ class FourierSynthWindow(QMainWindow):
     def _on_duration_changed(self, value: float):
         self.duration = float(value)
 
+    def _on_loop_toggled(self, checked: bool):
+        self.loop_audio = bool(checked)
+        self.dur_spin.setEnabled(not self.loop_audio)
+        self._audio_looping = self.loop_audio
+        if not self.loop_audio and self._is_playing:
+            # Switch cleanly to finite remaining duration from current cursor
+            sr = self._audio_sample_rate
+            self._audio_total_samples = self._audio_cursor + max(1, int(round(self.duration * sr)))
+        self._update_status_bar()
+
     def _on_volume_changed(self, raw_value: int):
         self.volume = raw_value / 100.0
         self._publish_audio_params()
@@ -1062,12 +1106,25 @@ class FourierSynthWindow(QMainWindow):
         return np.clip(audio * self.volume * 0.85, -1.0, 1.0).astype(np.float32)
 
     def _audio_callback(self, outdata, frames, _time_info, _status):
-        remaining = self._audio_total_samples - self._audio_cursor
-        if remaining <= 0:
-            outdata.fill(0.0)
-            raise sd.CallbackStop()
+        fade_len = self._audio_fade_len
+        looping = self._audio_looping
+        fadeout_pos = self._audio_fadeout_pos
 
-        n_render = min(frames, remaining)
+        if fadeout_pos >= 0:
+            remaining = max(0, fade_len - fadeout_pos)
+            if remaining <= 0:
+                outdata.fill(0.0)
+                raise sd.CallbackStop()
+            n_render = min(frames, remaining)
+        elif not looping:
+            remaining = self._audio_total_samples - self._audio_cursor
+            if remaining <= 0:
+                outdata.fill(0.0)
+                raise sd.CallbackStop()
+            n_render = min(frames, remaining)
+        else:
+            n_render = frames
+
         freq, volume, norm_scale, s_coef, c_coef = self._audio_params
         sr = self._audio_sample_rate
 
@@ -1079,29 +1136,38 @@ class FourierSynthWindow(QMainWindow):
         block *= norm_scale * volume * 0.85
 
         # Apply smooth 15 ms cosine fade-in / fade-out across block boundaries
-        fade_len = self._audio_fade_len
         if fade_len > 1:
             idx = self._audio_cursor + np.arange(n_render, dtype=np.int64)
             in_mask = idx < fade_len
             if np.any(in_mask):
                 block[in_mask] *= 0.5 * (1.0 - np.cos(np.pi * idx[in_mask] / fade_len))
-            out_start = self._audio_total_samples - fade_len
-            out_mask = idx >= out_start
-            if np.any(out_mask):
-                dist = (self._audio_total_samples - 1) - idx[out_mask]
-                block[out_mask] *= 0.5 * (1.0 - np.cos(np.pi * dist / fade_len))
+
+            if fadeout_pos >= 0:
+                f_idx = fadeout_pos + np.arange(n_render, dtype=np.int64)
+                dist = np.maximum(0, (fade_len - 1) - f_idx)
+                block *= 0.5 * (1.0 - np.cos(np.pi * dist / fade_len))
+            elif not looping:
+                out_start = self._audio_total_samples - fade_len
+                out_mask = idx >= out_start
+                if np.any(out_mask):
+                    dist = (self._audio_total_samples - 1) - idx[out_mask]
+                    block[out_mask] *= 0.5 * (1.0 - np.cos(np.pi * dist / fade_len))
 
         outdata[:n_render, 0] = np.clip(block, -1.0, 1.0).astype(np.float32)
         if n_render < frames:
             outdata[n_render:, 0] = 0.0
 
         self._audio_cursor += n_render
-        if self._audio_cursor >= self._audio_total_samples:
+        if fadeout_pos >= 0:
+            self._audio_fadeout_pos += n_render
+            if self._audio_fadeout_pos >= fade_len:
+                raise sd.CallbackStop()
+        elif not looping and self._audio_cursor >= self._audio_total_samples:
             raise sd.CallbackStop()
 
     def toggle_playback(self):
         if self._is_playing:
-            self.stop_playback()
+            self.stop_playback(smooth=True)
         else:
             self.start_playback()
 
@@ -1120,7 +1186,9 @@ class FourierSynthWindow(QMainWindow):
             self._audio_phase = 0.0
             self._audio_cursor = 0
             self._audio_total_samples = total
-            self._audio_fade_len = min(int(0.015 * sr), total // 4)
+            self._audio_fade_len = min(int(0.015 * sr), max(2, total // 4))
+            self._audio_looping = self.loop_audio
+            self._audio_fadeout_pos = -1
             self._publish_audio_params()
 
             self._audio_stream = sd.OutputStream(
@@ -1147,7 +1215,11 @@ class FourierSynthWindow(QMainWindow):
             except Exception:
                 pass
 
-    def stop_playback(self):
+    def stop_playback(self, smooth: bool = False):
+        if smooth and self._audio_stream is not None and self._audio_fade_len > 1:
+            self._audio_fadeout_pos = 0
+            self._set_playing_state(False)
+            return
         self._playback_gen += 1
         self._close_audio_stream()
         self._set_playing_state(False)
@@ -1169,13 +1241,16 @@ class FourierSynthWindow(QMainWindow):
         active_sin = int(np.count_nonzero(np.abs(self.sine_coef) > ACTIVE_EPS))
         active_cos = int(np.count_nonzero(np.abs(self.cos_coef) > ACTIVE_EPS))
         peak = float(np.max(np.abs(self.signal))) if len(self.signal) else 0.0
-        state = "Playing (live)..." if self._is_playing else "Ready"
+        if self._is_playing:
+            state = "Looping (live)..." if self.loop_audio else "Playing (live)..."
+        else:
+            state = "Ready"
         note = freq_to_note(self.freq)
         self.status_bar.showMessage(
             f"{state}   |   f0 = {self.freq:g} Hz ({note})   |   "
             f"Active harmonics: {active_sin} sin, {active_cos} cos   |   "
             f"Peak: {peak:.2f}   |   Vol: {int(round(self.volume * 100))}%   "
-            f"(Double-click any fader to reset)"
+            f"(Space: Play/Stop · Double-click fader: reset)"
         )
 
     def closeEvent(self, event):
