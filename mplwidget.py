@@ -17,6 +17,9 @@ ACCENT_CYAN = "#38bdf8"
 ACCENT_VIOLET = "#a78bfa"
 ZERO_LINE = "#484f58"
 
+MAX_HARMONICS = 100
+ACTIVE_EPS = 1e-4
+
 
 class MplWidget(QWidget):
     """Dark-themed dual Matplotlib canvas showing time-domain waveform and harmonic spectrum."""
@@ -42,6 +45,8 @@ class MplWidget(QWidget):
         self._wave_fill = None
         self._wave_glow = None
         self._wave_line = None
+        self._sin_bars = None
+        self._cos_bars = None
         self._init_axes()
 
         layout = QVBoxLayout(self)
@@ -50,7 +55,9 @@ class MplWidget(QWidget):
 
     def _style_axis(self, ax, title, xlabel, ylabel):
         ax.set_facecolor(BG_PLOT)
-        ax.set_title(title, color=TEXT_PRIMARY, fontsize=10.5, fontweight="bold", pad=10, loc="left")
+        ax.set_title(
+            title, color=TEXT_PRIMARY, fontsize=10.5, fontweight="bold", pad=10, loc="left"
+        )
         ax.set_xlabel(xlabel, color=TEXT_MUTED, fontsize=8.5, labelpad=6)
         ax.set_ylabel(ylabel, color=TEXT_MUTED, fontsize=8.5, labelpad=6)
         ax.tick_params(colors=TEXT_MUTED, labelsize=8, length=3, width=0.8)
@@ -63,6 +70,7 @@ class MplWidget(QWidget):
         ax.spines["right"].set_visible(False)
 
     def _init_axes(self):
+        # Time-domain axis
         self._style_axis(self.ax_wave, "Time-Domain Waveform", "Time (ms)", "Amplitude")
         self.ax_wave.axhline(0.0, color=ZERO_LINE, linewidth=0.9, linestyle="--", zorder=1)
         (self._wave_glow,) = self.ax_wave.plot(
@@ -72,8 +80,44 @@ class MplWidget(QWidget):
             [], [], color=ACCENT_CYAN, linewidth=2.0, zorder=3
         )
 
+        # Harmonic spectrum axis — pre-allocate bar patches once for fast updates
         self._style_axis(self.ax_spec, "Harmonic Coefficients", "Harmonic (n)", "Coefficient")
         self.ax_spec.axhline(0.0, color=ZERO_LINE, linewidth=0.9, linestyle="--", zorder=1)
+
+        n_idx = np.arange(1, MAX_HARMONICS + 1, dtype=np.float64)
+        bar_width = 0.40
+        zeros = np.zeros(MAX_HARMONICS, dtype=np.float64)
+
+        self._sin_bars = self.ax_spec.bar(
+            n_idx - bar_width / 2,
+            zeros,
+            width=bar_width,
+            color=ACCENT_CYAN,
+            alpha=0.9,
+            label=r"Sine ($b_n$)",
+            zorder=3,
+        )
+        self._cos_bars = self.ax_spec.bar(
+            n_idx + bar_width / 2,
+            zeros,
+            width=bar_width,
+            color=ACCENT_VIOLET,
+            alpha=0.9,
+            label=r"Cosine ($a_n$)",
+            zorder=3,
+        )
+
+        legend = self.ax_spec.legend(
+            loc="upper right",
+            frameon=True,
+            facecolor=BG_CARD,
+            edgecolor=SPINE_COLOR,
+            fontsize=8,
+            labelcolor=TEXT_PRIMARY,
+            borderpad=0.4,
+            handlelength=1.2,
+        )
+        legend.get_frame().set_alpha(0.92)
 
     def update_plots(
         self,
@@ -82,8 +126,6 @@ class MplWidget(QWidget):
         sine_coef,
         cos_coef,
         freq_hz,
-        sine_bank_start=0,
-        cos_bank_start=0,
     ):
         t_ms = t_seconds * 1000.0
 
@@ -114,63 +156,36 @@ class MplWidget(QWidget):
             loc="left",
         )
 
-        # --- Update Harmonic Spectrum ---
-        self.ax_spec.clear()
-        self._style_axis(self.ax_spec, "Harmonic Coefficients", "Harmonic (n)", "Coefficient")
-        self.ax_spec.axhline(0.0, color=ZERO_LINE, linewidth=0.9, linestyle="--", zorder=1)
-
-        nz_sin = np.flatnonzero(np.abs(sine_coef) > 1e-4)
-        nz_cos = np.flatnonzero(np.abs(cos_coef) > 1e-4)
+        # --- Update Harmonic Spectrum in-place (no clear / re-allocation) ---
+        nz_sin = np.flatnonzero(np.abs(sine_coef) > ACTIVE_EPS)
+        nz_cos = np.flatnonzero(np.abs(cos_coef) > ACTIVE_EPS)
         max_nz = 0
         if len(nz_sin) > 0:
             max_nz = max(max_nz, int(nz_sin[-1]) + 1)
         if len(nz_cos) > 0:
             max_nz = max(max_nz, int(nz_cos[-1]) + 1)
 
-        visible_end = max(10, min(100, max(max_nz, sine_bank_start + 10, cos_bank_start + 10)))
-        # Keep chart legible: if active harmonics span wide, cap bar width nicely
-        n_idx = np.arange(1, visible_end + 1)
-        s_vals = sine_coef[:visible_end]
-        c_vals = cos_coef[:visible_end]
+        # Keep view focused on active harmonics (at least 1..10); never squish when paging empty banks
+        visible_end = max(10, min(MAX_HARMONICS, max_nz))
 
-        width = 0.38 if visible_end <= 25 else 0.42
-        self.ax_spec.bar(
-            n_idx - width / 2,
-            s_vals,
-            width=width,
-            color=ACCENT_CYAN,
-            alpha=0.9,
-            label=r"Sine ($b_n$)",
-            zorder=3,
-        )
-        self.ax_spec.bar(
-            n_idx + width / 2,
-            c_vals,
-            width=width,
-            color=ACCENT_VIOLET,
-            alpha=0.9,
-            label=r"Cosine ($a_n$)",
-            zorder=3,
-        )
+        for i in range(MAX_HARMONICS):
+            is_visible = i < visible_end
+            s_bar = self._sin_bars[i]
+            c_bar = self._cos_bars[i]
+            s_bar.set_visible(is_visible)
+            c_bar.set_visible(is_visible)
+            if is_visible:
+                s_bar.set_height(float(sine_coef[i]))
+                c_bar.set_height(float(cos_coef[i]))
 
+        s_vis = sine_coef[:visible_end]
+        c_vis = cos_coef[:visible_end]
         spec_peak = max(
             1.05,
-            float(np.max(np.abs(s_vals))) * 1.15 if len(s_vals) else 1.05,
-            float(np.max(np.abs(c_vals))) * 1.15 if len(c_vals) else 1.05,
+            float(np.max(np.abs(s_vis))) * 1.15 if len(s_vis) else 1.05,
+            float(np.max(np.abs(c_vis))) * 1.15 if len(c_vis) else 1.05,
         )
         self.ax_spec.set_xlim(0.2, visible_end + 0.8)
         self.ax_spec.set_ylim(-spec_peak, spec_peak)
-
-        legend = self.ax_spec.legend(
-            loc="upper right",
-            frameon=True,
-            facecolor=BG_CARD,
-            edgecolor=SPINE_COLOR,
-            fontsize=8,
-            labelcolor=TEXT_PRIMARY,
-            borderpad=0.4,
-            handlelength=1.2,
-        )
-        legend.get_frame().set_alpha(0.92)
 
         self.canvas.draw_idle()

@@ -2,8 +2,8 @@ import sys
 import numpy as np
 import sounddevice as sd
 
-from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QFont
+from PySide6.QtCore import QPointF, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -21,13 +21,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from mplwidget import MplWidget
+from mplwidget import ACTIVE_EPS, MplWidget
 
 
 NUM_HARMONICS = 100
 BANK_SIZE = 10
-PLOT_SAMPLES = 1000
-AUDIO_SAMPLE_RATE = 44100
+DEFAULT_AUDIO_SAMPLE_RATE = 44100
 
 NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
 
@@ -39,6 +38,57 @@ def freq_to_note(freq_hz: float) -> str:
     note = NOTE_NAMES[midi % 12]
     octave = (midi // 12) - 1
     return f"{note}{octave}"
+
+
+def render_harmonics_block(
+    phases_1: np.ndarray,
+    freq_hz: float,
+    sine_coef: np.ndarray,
+    cos_coef: np.ndarray,
+    sample_rate: float,
+) -> np.ndarray:
+    """Synthesize band-limited Fourier series samples using Chebyshev recurrence."""
+    out = np.zeros(len(phases_1), dtype=np.float64)
+    if freq_hz <= 0 or len(phases_1) == 0:
+        return out
+
+    nyquist = sample_rate * 0.5
+    max_audible = min(NUM_HARMONICS, int(np.floor((nyquist - 1e-6) / freq_hz)))
+    if max_audible < 1:
+        return out
+
+    audible_active = np.flatnonzero(
+        (np.abs(sine_coef[:max_audible]) > ACTIVE_EPS)
+        | (np.abs(cos_coef[:max_audible]) > ACTIVE_EPS)
+    )
+    if len(audible_active) == 0:
+        return out
+
+    top_n = int(audible_active[-1]) + 1
+    c1 = np.cos(phases_1)
+    s1 = np.sin(phases_1)
+    two_c1 = 2.0 * c1
+
+    c_prev = np.ones_like(c1)
+    s_prev = np.zeros_like(s1)
+    c_curr = c1
+    s_curr = s1
+
+    for n in range(1, top_n + 1):
+        idx = n - 1
+        b_n = sine_coef[idx]
+        a_n = cos_coef[idx]
+        if abs(b_n) > ACTIVE_EPS:
+            out += b_n * s_curr
+        if abs(a_n) > ACTIVE_EPS:
+            out += a_n * c_curr
+        if n < top_n:
+            c_next = two_c1 * c_curr - c_prev
+            s_next = two_c1 * s_curr - s_prev
+            c_prev, c_curr = c_curr, c_next
+            s_prev, s_curr = s_curr, s_next
+
+    return out
 
 
 UI_FONT = (
@@ -222,22 +272,20 @@ QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {{
 }}
 
 QComboBox {{
-    padding-right: 22px;
+    padding-right: 24px;
 }}
 
 QComboBox::drop-down {{
     subcontrol-origin: padding;
     subcontrol-position: top right;
-    width: 20px;
+    width: 22px;
     border-left: 1px solid #262c36;
 }}
 
 QComboBox::down-arrow {{
+    image: none;
     width: 0px;
     height: 0px;
-    border-left: 4px solid transparent;
-    border-right: 4px solid transparent;
-    border-top: 5px solid #8b949e;
 }}
 
 QComboBox QAbstractItemView {{
@@ -329,6 +377,30 @@ QStatusBar {{
 """
 
 
+class ChevronComboBox(QComboBox):
+    """QComboBox with a crisp anti-aliased chevron painted via QPainter."""
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(QColor("#8b949e"), 1.5)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+
+        cx = self.width() - 11.0
+        cy = self.height() / 2.0 + 1.0
+        painter.drawPolyline(
+            [
+                QPointF(cx - 3.5, cy - 2.0),
+                QPointF(cx, cy + 1.5),
+                QPointF(cx + 3.5, cy - 2.0),
+            ]
+        )
+        painter.end()
+
+
 class ResettableSlider(QSlider):
     """Vertical fader slider that resets to 0 on double-click."""
 
@@ -386,7 +458,7 @@ class HarmonicBankWidget(QFrame):
         self.prev_btn.clicked.connect(self._prev_bank)
         header.addWidget(self.prev_btn)
 
-        self.bank_combo = QComboBox()
+        self.bank_combo = ChevronComboBox()
         for start in range(0, NUM_HARMONICS, BANK_SIZE):
             self.bank_combo.addItem(f"n = {start + 1} – {start + BANK_SIZE}", start)
         self.bank_combo.currentIndexChanged.connect(self._on_combo_changed)
@@ -418,7 +490,7 @@ class HarmonicBankWidget(QFrame):
             val_lbl = QLabel("0.00")
             val_lbl.setProperty("class", "faderValue")
             val_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            val_lbl.setMinimumWidth(38)
+            val_lbl.setMinimumWidth(42)
 
             slider = ResettableSlider(Qt.Orientation.Vertical)
             slider.setProperty("class", slider_class)
@@ -497,13 +569,21 @@ class HarmonicBankWidget(QFrame):
 
     @staticmethod
     def _fmt_value(val: float) -> str:
-        if abs(val) < 0.005:
+        aval = abs(val)
+        if aval <= ACTIVE_EPS:
             return "0.00"
+        if aval < 0.0005:
+            return "+<.001" if val > 0 else "-<.001"
+        if aval < 0.005:
+            sign = "+" if val > 0 else "-"
+            return f"{sign}{aval:.3f}".replace(f"{sign}0", sign, 1)
         return f"{val:+.2f}"
 
 
 class FourierSynthWindow(QMainWindow):
-    """Modern Fourier Series visualizer and audio synthesizer."""
+    """Modern Fourier Series visualizer and real-time audio synthesizer."""
+
+    _playbackEnded = Signal(int)
 
     def __init__(self):
         super().__init__()
@@ -522,15 +602,29 @@ class FourierSynthWindow(QMainWindow):
 
         self.sine_coef = np.zeros(NUM_HARMONICS, dtype=np.float64)
         self.cos_coef = np.zeros(NUM_HARMONICS, dtype=np.float64)
-        self.t = np.zeros(PLOT_SAMPLES, dtype=np.float64)
-        self.signal = np.zeros(PLOT_SAMPLES, dtype=np.float64)
-        self._sin_basis = np.zeros((NUM_HARMONICS, PLOT_SAMPLES), dtype=np.float64)
-        self._cos_basis = np.zeros((NUM_HARMONICS, PLOT_SAMPLES), dtype=np.float64)
+        self.t = np.array([], dtype=np.float64)
+        self.signal = np.array([], dtype=np.float64)
+        self._sin_basis = np.empty((NUM_HARMONICS, 0), dtype=np.float64)
+        self._cos_basis = np.empty((NUM_HARMONICS, 0), dtype=np.float64)
 
+        # Streaming audio state
         self._is_playing = False
-        self._play_timer = QTimer(self)
-        self._play_timer.setSingleShot(True)
-        self._play_timer.timeout.connect(self._on_playback_finished)
+        self._playback_gen = 0
+        self._audio_stream = None
+        self._audio_sample_rate = self._detect_sample_rate()
+        self._audio_phase = 0.0
+        self._audio_cursor = 0
+        self._audio_total_samples = 0
+        self._audio_fade_len = 0
+        self._audio_params = (
+            self.freq,
+            self.volume,
+            1.0,
+            self.sine_coef.copy(),
+            self.cos_coef.copy(),
+        )
+
+        self._playbackEnded.connect(self._on_playback_ended)
 
         self._build_ui()
         self._rebuild_time_basis()
@@ -761,13 +855,27 @@ class FourierSynthWindow(QMainWindow):
     # DSP & Signal Synthesis
     # ------------------------------------------------------------------
     def _rebuild_time_basis(self):
+        # Scale sample count with cycles so even harmonic n=100 has >=12 samples/period (zero visual aliasing)
+        num_samples = max(2000, self.cycles * 1200)
         period = 1.0 / self.freq
-        self.t = np.linspace(0.0, self.cycles * period, num=PLOT_SAMPLES)
+        self.t = np.linspace(0.0, self.cycles * period, num=num_samples)
         w = 2.0 * np.pi * self.freq
         n = np.arange(1, NUM_HARMONICS + 1, dtype=np.float64)[:, None]
         phase = n * w * self.t[None, :]
         self._sin_basis = np.sin(phase)
         self._cos_basis = np.cos(phase)
+
+    def _publish_audio_params(self):
+        ac_signal = self.signal - self.dc_offset if len(self.signal) else self.signal
+        ac_peak = float(np.max(np.abs(ac_signal))) if len(ac_signal) else 0.0
+        norm_scale = 1.0 / max(1.0, ac_peak)
+        self._audio_params = (
+            self.freq,
+            self.volume,
+            norm_scale,
+            self.sine_coef.copy(),
+            self.cos_coef.copy(),
+        )
 
     def _synthesize_and_render(self):
         self.signal = (
@@ -775,14 +883,13 @@ class FourierSynthWindow(QMainWindow):
             + self.sine_coef @ self._sin_basis
             + self.cos_coef @ self._cos_basis
         )
+        self._publish_audio_params()
         self.mpl_widget.update_plots(
             t_seconds=self.t,
             signal=self.signal,
             sine_coef=self.sine_coef,
             cos_coef=self.cos_coef,
             freq_hz=self.freq,
-            sine_bank_start=self.sine_bank.bank_start,
-            cos_bank_start=self.cos_bank.bank_start,
         )
         self._update_status_bar()
 
@@ -852,7 +959,6 @@ class FourierSynthWindow(QMainWindow):
     def _on_bank_changed(self, _bank_start: int):
         self.sine_bank.sync_from_array(self.sine_coef)
         self.cos_bank.sync_from_array(self.cos_coef)
-        self._synthesize_and_render()
 
     def _zero_sine_bank(self, bank_start: int):
         self.sine_coef[bank_start : bank_start + BANK_SIZE] = 0.0
@@ -879,10 +985,12 @@ class FourierSynthWindow(QMainWindow):
 
     def _on_volume_changed(self, raw_value: int):
         self.volume = raw_value / 100.0
+        self._publish_audio_params()
         self._update_status_bar()
 
     def _on_dc_changed(self, value: float):
         self.dc_offset = float(value)
+        self._set_active_preset_ui(None)
         self._synthesize_and_render()
 
     def _on_cycles_changed(self, value: int):
@@ -896,40 +1004,100 @@ class FourierSynthWindow(QMainWindow):
             self.apply_preset(self.active_preset)
 
     # ------------------------------------------------------------------
-    # Audio Engine (Non-blocking, Nyquist band-limited)
+    # Audio Engine (Live phase-continuous streaming, Nyquist band-limited)
     # ------------------------------------------------------------------
+    @staticmethod
+    def _detect_sample_rate() -> int:
+        try:
+            dev = sd.query_devices(kind="output")
+            sr = int(round(dev.get("default_samplerate", DEFAULT_AUDIO_SAMPLE_RATE)))
+            if 8000 <= sr <= 192000:
+                return sr
+        except Exception:
+            pass
+        return DEFAULT_AUDIO_SAMPLE_RATE
+
+    def _preflight_audio_check(self) -> str | None:
+        """Return a user-facing reason if playback would be silent, else None."""
+        if self.volume <= 0.0:
+            return "Volume is muted (0%) — turn up Vol to hear audio."
+
+        has_active = bool(
+            np.any(np.abs(self.sine_coef) > ACTIVE_EPS)
+            or np.any(np.abs(self.cos_coef) > ACTIVE_EPS)
+        )
+        if not has_active:
+            return "Signal is silent — raise a fader or select a preset."
+
+        nyquist = self._audio_sample_rate * 0.5
+        max_audible = min(NUM_HARMONICS, int(np.floor((nyquist - 1e-6) / self.freq)))
+        has_audible = max_audible >= 1 and bool(
+            np.any(np.abs(self.sine_coef[:max_audible]) > ACTIVE_EPS)
+            or np.any(np.abs(self.cos_coef[:max_audible]) > ACTIVE_EPS)
+        )
+        if not has_audible:
+            return (
+                f"All active harmonics exceed Nyquist ({nyquist / 1000.0:.2f} kHz) "
+                "— lower frequency or use lower harmonics."
+            )
+        return None
+
     def _synthesize_audio(self) -> np.ndarray:
-        num_samples = int(round(self.duration * AUDIO_SAMPLE_RATE))
-        t_audio = np.arange(num_samples, dtype=np.float64) / AUDIO_SAMPLE_RATE
-        w = 2.0 * np.pi * self.freq
-        nyquist = AUDIO_SAMPLE_RATE * 0.5
+        """Offline full-buffer render using Chebyshev recurrence (used by tests & export)."""
+        sr = self._audio_sample_rate
+        num_samples = int(round(self.duration * sr))
+        phases_1 = (2.0 * np.pi * self.freq / sr) * np.arange(num_samples, dtype=np.float64)
+        audio = render_harmonics_block(phases_1, self.freq, self.sine_coef, self.cos_coef, sr)
 
-        audio = np.zeros(num_samples, dtype=np.float64)
-
-        active_sin = np.flatnonzero(np.abs(self.sine_coef) > 1e-6)
-        for idx in active_sin:
-            n = idx + 1
-            if n * self.freq < nyquist:
-                audio += self.sine_coef[idx] * np.sin(n * w * t_audio)
-
-        active_cos = np.flatnonzero(np.abs(self.cos_coef) > 1e-6)
-        for idx in active_cos:
-            n = idx + 1
-            if n * self.freq < nyquist:
-                audio += self.cos_coef[idx] * np.cos(n * w * t_audio)
-
-        peak = float(np.max(np.abs(audio)))
+        peak = float(np.max(np.abs(audio))) if len(audio) else 0.0
         if peak > 1.0:
             audio /= peak
 
-        # Smooth 15 ms cosine fade-in / fade-out to avoid clicks
-        fade_len = min(int(0.015 * AUDIO_SAMPLE_RATE), num_samples // 4)
+        fade_len = min(int(0.015 * sr), num_samples // 4)
         if fade_len > 1:
             ramp = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, fade_len)))
             audio[:fade_len] *= ramp
             audio[-fade_len:] *= ramp[::-1]
 
-        return (audio * self.volume * 0.85).astype(np.float32)
+        return np.clip(audio * self.volume * 0.85, -1.0, 1.0).astype(np.float32)
+
+    def _audio_callback(self, outdata, frames, _time_info, _status):
+        remaining = self._audio_total_samples - self._audio_cursor
+        if remaining <= 0:
+            outdata.fill(0.0)
+            raise sd.CallbackStop()
+
+        n_render = min(frames, remaining)
+        freq, volume, norm_scale, s_coef, c_coef = self._audio_params
+        sr = self._audio_sample_rate
+
+        step = 2.0 * np.pi * freq / sr
+        phases_1 = self._audio_phase + step * np.arange(n_render, dtype=np.float64)
+        self._audio_phase = float((self._audio_phase + step * n_render) % (2.0 * np.pi))
+
+        block = render_harmonics_block(phases_1, freq, s_coef, c_coef, sr)
+        block *= norm_scale * volume * 0.85
+
+        # Apply smooth 15 ms cosine fade-in / fade-out across block boundaries
+        fade_len = self._audio_fade_len
+        if fade_len > 1:
+            idx = self._audio_cursor + np.arange(n_render, dtype=np.int64)
+            in_mask = idx < fade_len
+            if np.any(in_mask):
+                block[in_mask] *= 0.5 * (1.0 - np.cos(np.pi * idx[in_mask] / fade_len))
+            out_start = self._audio_total_samples - fade_len
+            out_mask = idx >= out_start
+            if np.any(out_mask):
+                dist = (self._audio_total_samples - 1) - idx[out_mask]
+                block[out_mask] *= 0.5 * (1.0 - np.cos(np.pi * dist / fade_len))
+
+        outdata[:n_render, 0] = np.clip(block, -1.0, 1.0).astype(np.float32)
+        if n_render < frames:
+            outdata[n_render:, 0] = 0.0
+
+        self._audio_cursor += n_render
+        if self._audio_cursor >= self._audio_total_samples:
+            raise sd.CallbackStop()
 
     def toggle_playback(self):
         if self._is_playing:
@@ -938,29 +1106,56 @@ class FourierSynthWindow(QMainWindow):
             self.start_playback()
 
     def start_playback(self):
+        reason = self._preflight_audio_check()
+        if reason is not None:
+            self.status_bar.showMessage(reason, 4000)
+            return
+
+        self._close_audio_stream()
         try:
-            audio = self._synthesize_audio()
-            if not np.any(audio):
-                self.status_bar.showMessage("Signal is silent — raise a fader or select a preset.", 3000)
-                return
-            sd.stop()
-            sd.play(audio, samplerate=AUDIO_SAMPLE_RATE, blocking=False)
+            sr = self._audio_sample_rate
+            total = max(1, int(round(self.duration * sr)))
+            self._playback_gen += 1
+            gen = self._playback_gen
+            self._audio_phase = 0.0
+            self._audio_cursor = 0
+            self._audio_total_samples = total
+            self._audio_fade_len = min(int(0.015 * sr), total // 4)
+            self._publish_audio_params()
+
+            self._audio_stream = sd.OutputStream(
+                samplerate=sr,
+                channels=1,
+                dtype="float32",
+                callback=self._audio_callback,
+                finished_callback=lambda g=gen: self._playbackEnded.emit(g),
+            )
+            self._audio_stream.start()
             self._set_playing_state(True)
-            self._play_timer.start(int(self.duration * 1000) + 80)
         except Exception as exc:
+            self._close_audio_stream()
             self._set_playing_state(False)
             self.status_bar.showMessage(f"Audio playback error: {exc}", 5000)
 
+    def _close_audio_stream(self):
+        stream = self._audio_stream
+        self._audio_stream = None
+        if stream is not None:
+            try:
+                stream.stop()
+                stream.close()
+            except Exception:
+                pass
+
     def stop_playback(self):
-        self._play_timer.stop()
-        try:
-            sd.stop()
-        except Exception:
-            pass
+        self._playback_gen += 1
+        self._close_audio_stream()
         self._set_playing_state(False)
 
-    def _on_playback_finished(self):
-        self._set_playing_state(False)
+    def _on_playback_ended(self, gen: int):
+        if gen == self._playback_gen:
+            self._close_audio_stream()
+            self._set_playing_state(False)
 
     def _set_playing_state(self, playing: bool):
         self._is_playing = playing
@@ -971,13 +1166,13 @@ class FourierSynthWindow(QMainWindow):
         self._update_status_bar()
 
     def _update_status_bar(self):
-        active_sin = int(np.count_nonzero(np.abs(self.sine_coef) > 1e-4))
-        active_cos = int(np.count_nonzero(np.abs(self.cos_coef) > 1e-4))
+        active_sin = int(np.count_nonzero(np.abs(self.sine_coef) > ACTIVE_EPS))
+        active_cos = int(np.count_nonzero(np.abs(self.cos_coef) > ACTIVE_EPS))
         peak = float(np.max(np.abs(self.signal))) if len(self.signal) else 0.0
-        state = "Playing..." if self._is_playing else "Ready"
+        state = "Playing (live)..." if self._is_playing else "Ready"
         note = freq_to_note(self.freq)
         self.status_bar.showMessage(
-            f"{state}   |   f₀ = {self.freq:g} Hz ({note})   |   "
+            f"{state}   |   f0 = {self.freq:g} Hz ({note})   |   "
             f"Active harmonics: {active_sin} sin, {active_cos} cos   |   "
             f"Peak: {peak:.2f}   |   Vol: {int(round(self.volume * 100))}%   "
             f"(Double-click any fader to reset)"
