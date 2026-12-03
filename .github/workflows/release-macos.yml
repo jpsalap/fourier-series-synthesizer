@@ -1,4 +1,4 @@
-name: Build & Upload macOS Apple Silicon (.app)
+name: Build & Upload macOS Apps (.app)
 
 on:
   push:
@@ -10,6 +10,15 @@ on:
         description: "Comma-separated tags to build (or 'all' for v1.0.0..v2.0.0)"
         required: true
         default: "all"
+      arch:
+        description: "Target architecture(s): arm64, x86_64, or both"
+        required: true
+        default: "both"
+        type: choice
+        options:
+          - both
+          - arm64
+          - x86_64
 
 permissions:
   contents: write
@@ -18,14 +27,15 @@ jobs:
   plan:
     runs-on: ubuntu-latest
     outputs:
-      tags: ${{ steps.set-tags.outputs.tags }}
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
     steps:
-      - id: set-tags
+      - id: set-matrix
         shell: python
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_TAGS: ${{ github.event.inputs.tags }}
+          INPUT_ARCH: ${{ github.event.inputs.arch }}
         run: |
           import json, os
           all_tags = [
@@ -34,19 +44,33 @@ jobs:
           ]
           if os.environ["EVENT_NAME"] == "push":
               tags = [os.environ["REF_NAME"]]
+              arch_choice = "both"
           else:
               raw = os.environ.get("INPUT_TAGS", "all").strip()
               tags = all_tags if raw.lower() == "all" else [t.strip() for t in raw.split(",") if t.strip()]
-          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
-              fh.write(f"tags={json.dumps(tags)}\n")
+              arch_choice = os.environ.get("INPUT_ARCH", "both").strip()
 
-  build-arm64:
+          runners = []
+          if arch_choice in ("both", "arm64"):
+              runners.append({"os": "macos-15", "arch": "arm64"})
+          if arch_choice in ("both", "x86_64"):
+              runners.append({"os": "macos-15-intel", "arch": "x86_64"})
+
+          include = [
+              {"tag": tag, "os": r["os"], "arch": r["arch"]}
+              for tag in tags
+              for r in runners
+          ]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write(f"matrix={json.dumps({'include': include})}\n")
+
+  build-macos:
+    name: Build ${{ matrix.tag }} (${{ matrix.arch }})
     needs: plan
-    runs-on: macos-15
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
-      matrix:
-        tag: ${{ fromJson(needs.plan.outputs.tags) }}
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
 
     steps:
       - name: Checkout repository (full history for tags & icon)
@@ -55,10 +79,12 @@ jobs:
           fetch-depth: 0
           ref: main
 
-      - name: Verify Apple Silicon runner architecture
+      - name: Verify runner architecture
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
           uname -m
-          test "$(uname -m)" = "arm64"
+          test "$(uname -m)" = "$ARCH"
 
       - name: Set up Python 3.13
         uses: actions/setup-python@v5
@@ -76,21 +102,23 @@ jobs:
             pip install "PySide6>=6.7" "matplotlib>=3.9" "numpy>=2.0" "sounddevice>=0.5" pyinstaller
           fi
 
-      - name: Build, smoke-test, and package macOS arm64 .app
+      - name: Build, codesign-verify, smoke-test, and package .app
         env:
           TAG: ${{ matrix.tag }}
+          ARCH: ${{ matrix.arch }}
         run: |
           python - <<'PY'
-          import os, plistlib, shutil, subprocess, time
+          import os, subprocess, time
           from pathlib import Path
 
           tag = os.environ["TAG"]
+          arch = os.environ["ARCH"]
           version = tag.lstrip("v")
           repo_dir = Path.cwd()
           icon_icns = repo_dir / "assets" / "icon.icns"
           icon_png = repo_dir / "assets" / "icon.png"
 
-          build_dir = Path("/tmp/fourier_arm64_build") / tag
+          build_dir = Path("/tmp/fourier_build") / f"{tag}-{arch}"
           src_dir = build_dir / "src"
           dist_dir = build_dir / "dist"
           work_dir = build_dir / "work"
@@ -100,40 +128,95 @@ jobs:
           subprocess.run(["tar", "-x", "-C", str(src_dir)], input=archive.stdout, check=True)
 
           app_name = "Fourier Series Synthesizer"
-          cmd = [
-              "pyinstaller",
-              "--windowed",
-              "--onedir",
-              "--noconfirm",
-              "--clean",
-              "--name", app_name,
-              "--icon", str(icon_icns),
-              "--osx-bundle-identifier", "com.jpsalap.fourierseriessynthesizer",
-              "--distpath", str(dist_dir),
-              "--workpath", str(work_dir),
-              "--specpath", str(build_dir),
-              "--collect-all", "_sounddevice_data",
-              "--exclude-module", "tkinter",
-              "--exclude-module", "pytest",
-              "--paths", str(src_dir),
-          ]
-          if icon_png.exists():
-              cmd.extend(["--add-data", f"{icon_png}:assets"])
+          excludes = ["tkinter", "pytest"]
           if tag.startswith("v2."):
-              cmd.extend(["--exclude-module", "matplotlib", "--exclude-module", "PIL"])
-          cmd.append(str(src_dir / "main.py"))
+              excludes.extend(["matplotlib", "PIL"])
+          datas = [(str(icon_png), "assets")] if icon_png.exists() else []
 
-          subprocess.run(cmd, cwd=str(src_dir), check=True)
+          spec_path = build_dir / "fourier.spec"
+          spec_path.write_text(f"""# -*- mode: python ; coding: utf-8 -*-
+          from PyInstaller.utils.hooks import collect_all
+
+          sd_datas, sd_binaries, sd_hiddenimports = collect_all('_sounddevice_data')
+
+          a = Analysis(
+              [{str(src_dir / 'main.py')!r}],
+              pathex=[{str(src_dir)!r}],
+              binaries=sd_binaries,
+              datas={datas!r} + sd_datas,
+              hiddenimports=sd_hiddenimports,
+              hookspath=[],
+              hooksconfig={{}},
+              runtime_hooks=[],
+              excludes={excludes!r},
+              noarchive=False,
+          )
+          pyz = PYZ(a.pure)
+          exe = EXE(
+              pyz,
+              a.scripts,
+              [],
+              exclude_binaries=True,
+              name={app_name!r},
+              debug=False,
+              bootloader_ignore_signals=False,
+              strip=False,
+              upx=False,
+              console=False,
+              disable_windowed_traceback=False,
+              argv_emulation=False,
+              target_arch=None,
+              codesign_identity=None,
+              entitlements_file=None,
+              icon={str(icon_icns)!r},
+          )
+          coll = COLLECT(
+              exe,
+              a.binaries,
+              a.datas,
+              strip=False,
+              upx=False,
+              name={app_name!r},
+          )
+          app = BUNDLE(
+              coll,
+              name={f'{app_name}.app'!r},
+              icon={str(icon_icns)!r},
+              bundle_identifier='com.jpsalap.fourierseriessynthesizer',
+              info_plist={{
+                  'CFBundleName': {app_name!r},
+                  'CFBundleDisplayName': {app_name!r},
+                  'CFBundleShortVersionString': {version!r},
+                  'CFBundleVersion': {version!r},
+                  'NSHighResolutionCapable': True,
+              }},
+          )
+          """.replace("\n          ", "\n"), encoding="utf-8")
+
+          subprocess.run(
+              [
+                  "pyinstaller", "--noconfirm", "--clean",
+                  "--distpath", str(dist_dir),
+                  "--workpath", str(work_dir),
+                  str(spec_path),
+              ],
+              cwd=str(src_dir),
+              check=True,
+          )
 
           app_bundle = dist_dir / f"{app_name}.app"
-          plist_path = app_bundle / "Contents" / "Info.plist"
-          with plist_path.open("rb") as fp:
-              plist = plistlib.load(fp)
-          plist["CFBundleShortVersionString"] = version
-          plist["CFBundleVersion"] = version
-          plist["NSHighResolutionCapable"] = True
-          with plist_path.open("wb") as fp:
-              plistlib.dump(plist, fp)
+          verify = subprocess.run(
+              ["codesign", "--verify", "--deep", "--strict", "--verbose=2", str(app_bundle)],
+              stdout=subprocess.PIPE,
+              stderr=subprocess.STDOUT,
+              text=True,
+          )
+          if verify.returncode != 0:
+              subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(app_bundle)], check=True)
+              subprocess.run(
+                  ["codesign", "--verify", "--deep", "--strict", "--verbose=2", str(app_bundle)],
+                  check=True,
+              )
 
           # Smoke-test offscreen launch
           exe_path = app_bundle / "Contents" / "MacOS" / app_name
@@ -147,7 +230,7 @@ jobs:
           proc.terminate()
           proc.wait(timeout=5)
 
-          zip_path = Path(f"/tmp/FourierSeriesSynthesizer-{tag}-macos-arm64.zip")
+          zip_path = Path(f"/tmp/FourierSeriesSynthesizer-{tag}-macos-{arch}.zip")
           subprocess.run(
               ["ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", str(app_bundle), str(zip_path)],
               check=True,
@@ -155,9 +238,10 @@ jobs:
           print(f"Built {zip_path.name} ({zip_path.stat().st_size / (1024*1024):.1f} MB)")
           PY
 
-      - name: Upload arm64 .app zip to GitHub release
+      - name: Upload .app zip to GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ matrix.tag }}
+          ARCH: ${{ matrix.arch }}
         run: |
-          gh release upload "$TAG" "/tmp/FourierSeriesSynthesizer-${TAG}-macos-arm64.zip" --clobber
+          gh release upload "$TAG" "/tmp/FourierSeriesSynthesizer-${TAG}-macos-${ARCH}.zip" --clobber
