@@ -115,7 +115,6 @@ jobs:
               "--collect-all", "_sounddevice_data",
               "--exclude-module", "tkinter",
               "--exclude-module", "pytest",
-              "--exclude-module", "unittest",
               "--paths", str(src_dir),
           ]
           if icon_png.exists():
