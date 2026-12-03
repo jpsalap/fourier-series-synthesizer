@@ -49,7 +49,7 @@ from fourier_synth.ui.plots import SignalPlotsWidget
 class FourierSynthWindow(QMainWindow):
     """Modern Fourier Series visualizer and real-time audio synthesizer."""
 
-    def __init__(self, render_throttle_ms: int = 33):
+    def __init__(self, render_throttle_ms: int = 16):
         super().__init__()
         self.setWindowTitle("Fourier Series Synthesizer")
         self.resize(1240, 780)

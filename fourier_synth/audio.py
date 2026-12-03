@@ -16,8 +16,8 @@ from fourier_synth.dsp import (
 )
 
 
-AUDIO_BLOCKSIZE = 1024
-AUDIO_LATENCY_SEC = 0.06
+AUDIO_BLOCKSIZE = 512
+AUDIO_LATENCY_SEC = 0.025
 
 
 class AudioEngine:

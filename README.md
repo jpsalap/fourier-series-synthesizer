@@ -1,6 +1,6 @@
 # Fourier Series Synthesizer
 
-An interactive desktop application built with **PySide6 (Qt 6)**, **Matplotlib**, **NumPy**, and **sounddevice** for visualizing periodic waveforms from their Fourier series expansion, exploring rotating phasors (epicycles), and playing the synthesized audio live.
+An interactive desktop application built with **PySide6 (Qt 6)**, **NumPy**, and **sounddevice** for visualizing periodic waveforms from their Fourier series expansion, exploring rotating phasors (epicycles), and playing the synthesized audio live at low latency.
 
 ![Fourier Series Synthesizer UI](assets/screenshot.png)
 
@@ -12,18 +12,18 @@ $$f(t) = a_0 + \sum_{n=1}^{N} \Big[ a_n \cos(n \omega_0 t) + b_n \sin(n \omega_0
 
 ## Features
 
-- **Dual Real-Time Plots & 3 Spectrum Modes:**
-  - **Time-Domain Waveform** with optional **Ideal Target Overlay** and live **RMS Error / % Energy Captured** convergence metrics.
-  - Switchable **Spectrum** views: **Signed ($a_n, b_n$)**, **Magnitude & Phase ($|c_n|, \phi_n$)** with twin phase axis, and **Log Magnitude (dB)** down to `-60 dB`.
+- **Native 60 FPS `QPainter` Plots (Zero Matplotlib):**
+  - **Time-Domain Waveform** oscilloscope with optional **Ideal Target Overlay** and live **RMS Error / % Energy Captured** convergence badge.
+  - Switchable **Spectrum Analyzer** views: **Signed ($a_n, b_n$)**, **Magnitude & Phase ($|c_n|, \phi_n$)** with twin phase axis, and **Log Magnitude (dB)** down to `-60 dB`.
 - **60 FPS Animated Epicycles View:** Native `QPainter` rotating-phasor visualization chaining active Fourier circles tip-to-tail with a glowing projection tether, live scrolling waveform trail, and **Pause**, **Speed (`0.1x–4.0x`)**, and **Circles (`1–50`)** controls.
 - **200-Harmonic Mixer & Sound-Design Tools:**
   - Separate **Sine ($b_n$)** and **Cosine ($a_n$)** 10-channel fader banks (`n = 1–10` through `91–100`) with live numeric readouts, harmonic frequency tooltips, per-bank zeroing, and double-click-to-reset faders.
   - One-click **Sculpt** actions: **Odd Only**, **Even Only**, **Randomize** ($1/n^{1.15}$-weighted musical timbres), and **Normalize**.
 - **Built-In Waveform Presets:** **Sine**, **Cosine**, **Triangle**, **Sawtooth**, and **Square** with configurable **Terms ($N$)** truncation (`1–100`), **DC ($a_0$)** offset, and **Cycles (`1–6`)**.
-- **Live Phase-Continuous Audio & Playable Piano:**
-  - Streaming `sounddevice.OutputStream` using Chebyshev recurrence with Nyquist band-limiting, automatic sample-rate detection, and 15 ms anti-click fade ramps — drag faders, change frequency, or toggle **∞ Loop** to morph sound live (`Space` to Play/Stop).
-  - Toggleable **2-Octave Playable Piano** (`C2–C6`) with click-drag glissando and QWERTY keyboard support (`A W S E D F T G Y H U J K`).
-- **WAV Export & JSON Patches:** Export 16-bit PCM `.wav` audio files and save/load custom harmonic patches as human-readable `.json` files (zero extra dependencies).
+- **Glitch-Free Low-Latency Audio & Playable Piano:**
+  - Precomputed 8,192-sample band-limited `irfft` wavetable engine with per-block crossfading, smooth frequency portamento, automatic sample-rate detection, and 25 ms streaming latency (`Space` to Play/Stop, `∞ Loop` for continuous sculpting).
+  - Toggleable **2-Octave Playable Piano** (`C2–C7`, up to `2200 Hz`) with click-drag glissando and last-note-priority QWERTY keyboard input (`A W S E D F T G Y H U J K`).
+- **WAV Export & JSON Patches:** Export 16-bit PCM `.wav` audio files and save/load validated `.json` harmonic patches using only Python's standard library.
 
 ### Animated Epicycles View
 
@@ -41,7 +41,7 @@ $$f(t) = a_0 + \sum_{n=1}^{N} \Big[ a_n \cos(n \omega_0 t) + b_n \sin(n \omega_0
 
 ## Installation
 
-Requires **Python 3.10+** (tested on **Python 3.13.5**).
+Requires **Python 3.10+** (tested on **Python 3.13.5**) and only 3 runtime dependencies (`PySide6`, `numpy`, `sounddevice`).
 
 ### Using Conda (Recommended)
 
@@ -73,23 +73,40 @@ python main.py
 
 - Click any **Preset** and sweep **Terms (N)** with **Ideal** enabled to watch the Fourier approximation converge and RMS error drop.
 - Switch the **View** toggle to **Epicycles** to see the rotating phasor circles trace your waveform in real time.
-- Enable **∞ Loop** (or press `Space`) and drag faders or use **Odd Only / Even Only / Randomize** to hear timbral changes live.
+- Enable **∞ Loop** (or press `Space`) and drag faders or use **Odd Only / Even Only / Randomize** to hear smooth, click-free live morphing.
 - Click **♪ Piano** to play melodies across 2 octaves with your mouse or keyboard (`A–K`).
 - Use **Save Patch / Load Patch** (`.json`) and **Export WAV** (`.wav`) to store patches or export synthesized tones.
+
+## Running Tests
+
+```bash
+python -m unittest discover -s tests -v
+```
 
 ## Project Structure
 
 ```text
 .
-├── main.py            # PySide6 GUI, Chebyshev audio engine, presets, WAV/JSON I/O
-├── mplwidget.py       # Dark-themed dual Matplotlib canvas (waveform + 3 spectrum modes)
-├── epicycles.py       # 60 FPS QPainter rotating-phasor (epicycles) visualization
-├── piano.py           # 2-octave playable piano strip with glissando & keyboard input
-├── requirements.txt   # Minimal Python dependencies
+├── main.py                        # Thin application entry point
+├── fourier_synth/
+│   ├── dsp.py                     # Pure NumPy Fourier math, presets, ideal targets, irfft wavetables
+│   ├── audio.py                   # Real-time wavetable AudioEngine (crossfade + portamento)
+│   ├── storage.py                 # 16-bit PCM WAV export & validated JSON patch I/O
+│   ├── theme.py                   # Dark-studio palette, platform fonts, Qt stylesheet
+│   └── ui/
+│       ├── window.py              # Main window controller
+│       ├── plots.py               # Native 60 FPS QPainter waveform & 3-mode spectrum canvases
+│       ├── epicycles.py           # 60 FPS QPainter rotating-phasor visualization
+│       ├── mixer.py               # 10-channel harmonic fader banks & custom controls
+│       └── piano.py               # 2-octave playable piano strip
+├── tests/
+│   ├── test_dsp.py                # Pure DSP, audio continuity, and storage unit tests (no Qt)
+│   └── test_ui.py                 # Offscreen PySide6 integration & live audio underflow tests
+├── requirements.txt               # Minimal runtime dependencies (PySide6, numpy, sounddevice)
 ├── assets/
-│   ├── screenshot.png # Main UI preview (waveform, Mag & Phase, piano)
-│   └── epicycles.png  # Epicycles view preview
-└── LICENSE            # MIT License
+│   ├── screenshot.png             # Main UI preview (native QPainter plots + piano)
+│   └── epicycles.png              # Epicycles view preview
+└── LICENSE                        # MIT License
 ```
 
 ## License
