@@ -1,6 +1,9 @@
 # Fourier Series Synthesizer
 
-An interactive desktop application built with **PySide6 (Qt 6)**, **NumPy**, and **sounddevice** for visualizing periodic waveforms from their Fourier series expansion, exploring rotating phasors (epicycles), and playing the synthesized audio live at low latency.
+An interactive **desktop & web** Fourier Series Synthesizer for visualizing periodic waveforms from their harmonic expansion, exploring rotating phasors (epicycles), and playing synthesized audio live at low latency.
+
+- **Try it in your browser (zero install):** **[https://jpsalap.github.io/fourier-series-synthesizer/](https://jpsalap.github.io/fourier-series-synthesizer/)**
+- **Desktop app:** Built with **PySide6 (Qt 6)**, **NumPy**, and **sounddevice** (prebuilt macOS Intel & Apple Silicon `.app` bundles available on [GitHub Releases](https://github.com/jpsalap/fourier-series-synthesizer/releases)).
 
 ![Fourier Series Synthesizer UI](assets/screenshot.png)
 
@@ -39,7 +42,24 @@ $$f(t) = a_0 + \sum_{n=1}^{N} \Big[ a_n \cos(n \omega_0 t) + b_n \sin(n \omega_0
 | **Sawtooth** | $b_n = \dfrac{2}{\pi n}(-1)^{n+1}$ |
 | **Square** | $b_n = \dfrac{1}{n}$ for odd $n$ *(scaled by $\frac{\pi}{4}$ so $b_1 = 1$)* |
 
-## Installation
+## Web App (Zero Install)
+
+Launch directly in any modern desktop or mobile browser at **[jpsalap.github.io/fourier-series-synthesizer](https://jpsalap.github.io/fourier-series-synthesizer/)**.
+
+Built as zero-build native ES Modules (`web/`) using **HTML5 Canvas 2D** and the **Web Audio API (`PeriodicWave`)**, it includes all desktop features plus web-native extras:
+
+- **Polyphonic Piano Chords:** Play multi-note chords via mouse, touch, or QWERTY keys (`A W S E D F T G Y H U J K`).
+- **Instant Shareable Patch Links:** Click **Share Link** to encode your exact harmonics into a `#patch=...` URL anyone can open immediately.
+- **Desktop-Compatible Patches & WAV Export:** Load and save `.json` patches interchangeably with the Python desktop app, or render 16-bit PCM `.wav` files in the browser.
+
+To run the web app locally (no Node/npm required):
+
+```bash
+python3 -m http.server 8765 --directory web
+# Then open http://localhost:8765/
+```
+
+## Desktop Installation
 
 Requires **Python 3.10+** (tested on **Python 3.13.5**) and only 3 runtime dependencies (`PySide6`, `numpy`, `sounddevice`).
 
@@ -99,6 +119,21 @@ python -m unittest discover -s tests -v
 │       ├── epicycles.py           # 60 FPS QPainter rotating-phasor visualization
 │       ├── mixer.py               # 10-channel harmonic fader banks & custom controls
 │       └── piano.py               # 2-octave playable piano strip
+├── web/                           # Zero-build Web App (GitHub Pages)
+│   ├── index.html                 # App layout
+│   ├── styles.css                 # Dark-studio theme & custom vertical faders
+│   ├── icon.png                   # App icon / favicon
+│   └── js/
+│       ├── dsp.js                 # Chebyshev Fourier synthesis, presets, ideal metrics, offline buffer
+│       ├── audio.js               # Web Audio PeriodicWave engine + polyphonic piano voices
+│       ├── plots.js               # 60 FPS Canvas waveform & 3-mode spectrum with hover tooltips
+│       ├── epicycles.js           # 60 FPS rotating phasor epicycles animator
+│       ├── piano.js               # Interactive 2-octave touch/pointer/QWERTY piano canvas
+│       ├── storage.js             # Desktop-compatible JSON patches, WAV encoder, #patch URL hash
+│       └── app.js                 # Main web UI controller
+├── .github/workflows/
+│   ├── deploy-pages.yml           # Auto-deploys web/ to GitHub Pages on push to main
+│   └── release-macos.yml          # Builds & signs macOS x86_64 + arm64 .app bundles on tag push
 ├── tests/
 │   ├── test_dsp.py                # Pure DSP, audio continuity, and storage unit tests (no Qt)
 │   └── test_ui.py                 # Offscreen PySide6 integration & live audio underflow tests
