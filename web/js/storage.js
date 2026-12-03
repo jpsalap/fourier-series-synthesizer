@@ -28,6 +28,9 @@ export function buildPatchObject({ freq, duration, cycles, dcOffset, sineCoef, c
 }
 
 function finiteNumber(raw, name) {
+  if (typeof raw === 'boolean' || raw === null || raw === '') {
+    throw new Error(`Invalid numeric value for '${name}'.`);
+  }
   const val = Number(raw);
   if (!Number.isFinite(val)) {
     throw new Error(`Non-finite numeric value for '${name}'.`);
@@ -48,10 +51,12 @@ export function parsePatchObject(data) {
     if (Array.isArray(raw)) {
       const len = Math.min(NUM_HARMONICS, raw.length);
       for (let i = 0; i < len; i++) {
+        if (raw[i] == null) continue;
         target[i] = clamp(finiteNumber(raw[i], `${fieldName}[${i}]`), -1.0, 1.0);
       }
     } else if (typeof raw === 'object') {
       for (const [k, v] of Object.entries(raw)) {
+        if (v == null) continue;
         const n = parseInt(k, 10);
         if (n >= 1 && n <= NUM_HARMONICS) {
           target[n - 1] = clamp(finiteNumber(v, `${fieldName}[${k}]`), -1.0, 1.0);
@@ -66,10 +71,10 @@ export function parsePatchObject(data) {
   return {
     sineCoef,
     cosCoef,
-    freq: data.freq !== undefined ? clamp(finiteNumber(data.freq, 'freq'), MIN_FREQ_HZ, MAX_FREQ_HZ) : null,
-    duration: data.duration !== undefined ? clamp(finiteNumber(data.duration, 'duration'), 0.2, 10.0) : null,
-    cycles: data.cycles !== undefined ? clamp(Math.round(finiteNumber(data.cycles, 'cycles')), 1, 6) : null,
-    dcOffset: clamp(finiteNumber(data.dc_offset ?? 0.0, 'dc_offset'), -1.0, 1.0),
+    freq: data.freq != null ? clamp(finiteNumber(data.freq, 'freq'), MIN_FREQ_HZ, MAX_FREQ_HZ) : null,
+    duration: data.duration != null ? clamp(finiteNumber(data.duration, 'duration'), 0.2, 10.0) : null,
+    cycles: data.cycles != null ? clamp(Math.round(finiteNumber(data.cycles, 'cycles')), 1, 6) : null,
+    dcOffset: data.dc_offset != null ? clamp(finiteNumber(data.dc_offset, 'dc_offset'), -1.0, 1.0) : 0.0,
   };
 }
 

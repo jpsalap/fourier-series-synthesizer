@@ -70,6 +70,8 @@ def save_patch(
 
 
 def _finite_float(raw_val, name: str) -> float:
+    if isinstance(raw_val, bool):
+        raise ValueError(f"Invalid boolean value for '{name}'.")
     val = float(raw_val)
     if not math.isfinite(val):
         raise ValueError(f"Non-finite numeric value for '{name}'.")
@@ -77,7 +79,7 @@ def _finite_float(raw_val, name: str) -> float:
 
 
 def load_patch(path: str | Path, num_harmonics: int = NUM_HARMONICS) -> PatchData:
-    """Load and validate a JSON harmonic patch, rejecting NaN/Infinity values."""
+    """Load and validate a JSON harmonic patch, rejecting NaN/Infinity/boolean values."""
     in_path = Path(path)
     data = json.loads(in_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
@@ -87,34 +89,48 @@ def load_patch(path: str | Path, num_harmonics: int = NUM_HARMONICS) -> PatchDat
     new_cos = np.zeros(num_harmonics, dtype=np.float64)
 
     def _fill(target: np.ndarray, raw, field_name: str):
+        if raw is None:
+            return
         if isinstance(raw, dict):
             for k, v in raw.items():
+                if v is None:
+                    continue
                 n = int(k)
                 if 1 <= n <= num_harmonics:
                     target[n - 1] = float(np.clip(_finite_float(v, f"{field_name}[{k}]"), -1.0, 1.0))
         elif isinstance(raw, list):
             for idx, v in enumerate(raw[:num_harmonics]):
+                if v is None:
+                    continue
                 target[idx] = float(np.clip(_finite_float(v, f"{field_name}[{idx}]"), -1.0, 1.0))
 
     _fill(new_sin, data.get("sine_coef", {}), "sine_coef")
     _fill(new_cos, data.get("cos_coef", {}), "cos_coef")
 
+    raw_freq = data.get("freq")
     freq = (
-        float(np.clip(_finite_float(data["freq"], "freq"), MIN_FREQ_HZ, MAX_FREQ_HZ))
-        if "freq" in data
+        float(np.clip(_finite_float(raw_freq, "freq"), MIN_FREQ_HZ, MAX_FREQ_HZ))
+        if raw_freq is not None
         else None
     )
+    raw_duration = data.get("duration")
     duration = (
-        float(np.clip(_finite_float(data["duration"], "duration"), 0.2, 10.0))
-        if "duration" in data
+        float(np.clip(_finite_float(raw_duration, "duration"), 0.2, 10.0))
+        if raw_duration is not None
         else None
     )
+    raw_cycles = data.get("cycles")
     cycles = (
-        int(np.clip(int(round(_finite_float(data["cycles"], "cycles"))), 1, 6))
-        if "cycles" in data
+        int(np.clip(int(round(_finite_float(raw_cycles, "cycles"))), 1, 6))
+        if raw_cycles is not None
         else None
     )
-    dc_offset = float(np.clip(_finite_float(data.get("dc_offset", 0.0), "dc_offset"), -1.0, 1.0))
+    raw_dc = data.get("dc_offset")
+    dc_offset = (
+        float(np.clip(_finite_float(raw_dc, "dc_offset"), -1.0, 1.0))
+        if raw_dc is not None
+        else 0.0
+    )
 
     return PatchData(
         sine_coef=new_sin,

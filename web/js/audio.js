@@ -168,6 +168,14 @@ export class WebAudioEngine {
 
     osc.connect(gain);
     gain.connect(this.masterGain);
+    osc.onended = () => {
+      try {
+        osc.disconnect();
+        gain.disconnect();
+      } catch {
+        // Ignore already-disconnected nodes
+      }
+    };
     osc.start(now);
 
     this._mainOsc = osc;
@@ -243,10 +251,19 @@ export class WebAudioEngine {
 
     osc.connect(gain);
     gain.connect(this.masterGain);
+    osc.onended = () => {
+      try {
+        osc.disconnect();
+        gain.disconnect();
+      } catch {
+        // Ignore already-disconnected nodes
+      }
+    };
     osc.start(now);
 
     this._pianoVoices.set(midi, { osc, gain });
-    this._rebalancePianoVoices();
+    // Only rebalance previously held voices so we don't clobber the new voice's attack ramp
+    this._rebalancePianoVoices(midi);
     return null;
   }
 
@@ -273,11 +290,12 @@ export class WebAudioEngine {
     }
   }
 
-  _rebalancePianoVoices() {
+  _rebalancePianoVoices(excludeMidi = null) {
     if (!this.ctx || this._pianoVoices.size === 0) return;
     const now = this.ctx.currentTime;
     const level = 0.72 / Math.sqrt(this._pianoVoices.size);
-    for (const voice of this._pianoVoices.values()) {
+    for (const [voiceMidi, voice] of this._pianoVoices.entries()) {
+      if (voiceMidi === excludeMidi) continue;
       voice.gain.gain.setTargetAtTime(level, now, 0.02);
     }
   }

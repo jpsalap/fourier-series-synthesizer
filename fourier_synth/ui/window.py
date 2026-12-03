@@ -93,7 +93,7 @@ class FourierSynthWindow(QMainWindow):
 
         self._build_ui()
         self._space_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Space), self)
-        self._space_shortcut.activated.connect(self.toggle_playback)
+        self._space_shortcut.activated.connect(self._on_space_shortcut)
         self._rebuild_time_basis()
         self.apply_preset("sine")
 
@@ -900,6 +900,10 @@ class FourierSynthWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Audio Transport Controls
     # ------------------------------------------------------------------
+    def _on_space_shortcut(self):
+        if not self._is_text_input_focused():
+            self.toggle_playback()
+
     def toggle_playback(self):
         if self._is_playing:
             self.stop_playback(smooth=True)

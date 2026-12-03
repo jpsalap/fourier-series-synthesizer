@@ -33,12 +33,13 @@ export class EpicycleCanvas {
     this._sine = new Float64Array(NUM_HARMONICS);
     this._cos = new Float64Array(NUM_HARMONICS);
     this._dcOffset = 0.0;
+    this._cycles = 2;
     this._phasors = [];
     this._totalActive = 0;
 
     this._theta = 0.0;
     this._speed = 1.0; // cycles per ~4 seconds at 1.0x
-    this._maxCircles = 12;
+    this._maxCircles = 20;
     this._paused = false;
     this._visible = false;
     this._rafId = null;
@@ -48,10 +49,11 @@ export class EpicycleCanvas {
     this._ro.observe(canvas);
   }
 
-  setHarmonics(sineCoef, cosCoef, dcOffset = 0.0) {
+  setHarmonics(sineCoef, cosCoef, dcOffset = 0.0, cycles = this._cycles) {
     this._sine.set(sineCoef);
     this._cos.set(cosCoef);
     this._dcOffset = dcOffset;
+    this._cycles = clamp(Math.round(cycles || 2), 1, 6);
     this._rebuildPhasors();
     this.render();
   }
@@ -196,12 +198,13 @@ export class EpicycleCanvas {
     const maxHorizR = Math.max(30, circleZoneW * 0.44);
     const scale = Math.min(maxVertR, maxHorizR) / maxExtent;
 
-    // Subtle gridlines inside trace region
+    // Subtle gridlines inside trace region (2 vertical divisions per cycle)
     ctx.strokeStyle = COLORS.grid;
     ctx.lineWidth = 1;
     ctx.setLineDash([]);
-    for (let k = 0; k <= 4; k++) {
-      const gx = traceLeft + (traceW * k) / 4;
+    const numGridCols = this._cycles * 2;
+    for (let k = 0; k <= numGridCols; k++) {
+      const gx = traceLeft + (traceW * k) / numGridCols;
       ctx.beginPath();
       ctx.moveTo(Math.round(gx) + 0.5, innerY + 34);
       ctx.lineTo(Math.round(gx) + 0.5, innerY + innerH - 12);
@@ -291,9 +294,9 @@ export class EpicycleCanvas {
     ctx.stroke();
     ctx.restore();
 
-    // Alias-free waveform trace (1.5 cycles of history trailing rightward from theta)
-    const spanRad = 3.0 * Math.PI; // 1.5 cycles
-    const numPoints = Math.min(1800, Math.max(360, highestN * 24));
+    // Alias-free waveform trace matching the active Cycles setting (1–6 cycles)
+    const spanRad = 2.0 * Math.PI * this._cycles;
+    const numPoints = Math.min(2400, Math.max(360, this._cycles * highestN * 20));
     ctx.save();
     ctx.beginPath();
     ctx.rect(traceLeft, innerY, traceW, innerH);

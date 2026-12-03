@@ -139,7 +139,8 @@ export class WaveformCanvas {
     ctx.fillStyle = COLORS.text;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    ctx.fillText('Synthesized Time-Domain Waveform', padLeft, 13);
+    const waveTitle = w < 460 ? 'Time-Domain Waveform' : 'Synthesized Time-Domain Waveform';
+    ctx.fillText(waveTitle, padLeft, 13);
 
     // Inline legend (right aligned in header strip — zero overlap with waveform)
     let legendX = padLeft + pw;
@@ -446,12 +447,18 @@ export class SpectrumCanvas {
     const maxN = Math.min(NUM_HARMONICS, Math.max(12, highestActive + 1));
     this._plotGeom = { padLeft, padTop, pw, ph, maxN };
 
-    // Header title + inline legend
-    const titles = {
-      signed: 'Harmonic Spectrum — Signed Coefficients',
-      mag_phase: 'Harmonic Spectrum — Magnitude & Phase',
-      db: 'Harmonic Spectrum — Log Magnitude (dB)',
-    };
+    // Header title + inline legend (compact titles on narrow/mobile viewports to prevent overlap)
+    const titles = w < 460
+      ? {
+          signed: 'Spectrum — Signed',
+          mag_phase: 'Spectrum — Mag & Phase',
+          db: 'Spectrum — Log (dB)',
+        }
+      : {
+          signed: 'Harmonic Spectrum — Signed Coefficients',
+          mag_phase: 'Harmonic Spectrum — Magnitude & Phase',
+          db: 'Harmonic Spectrum — Log Magnitude (dB)',
+        };
     ctx.font = `600 11.5px ${FONT_UI}`;
     ctx.fillStyle = COLORS.text;
     ctx.textAlign = 'left';
@@ -546,12 +553,17 @@ export class SpectrumCanvas {
       ctx.restore();
     }
 
-    // X ticks (integer harmonics)
+    // X ticks (integer harmonics, skipping the final edge tick if too close to the previous step)
     const xStep = Math.max(1, Math.ceil(maxN / Math.max(4, Math.floor(pw / 44))));
     ctx.setLineDash([]);
     ctx.font = `10px ${FONT_MONO}`;
+    let lastTickN = -Infinity;
     for (let n = 1; n <= maxN; n++) {
-      if (n === 1 || n === maxN || n % xStep === 0) {
+      const isStep = n === 1 || n % xStep === 0;
+      const isEnd = n === maxN && n - lastTickN >= Math.max(2, Math.ceil(xStep * 0.6));
+      if (isStep || isEnd) {
+        if (n > 1 && n - lastTickN < Math.max(1, Math.floor(xStep * 0.5))) continue;
+        lastTickN = n;
         const px = toCenterX(n);
         ctx.strokeStyle = COLORS.grid;
         ctx.beginPath();
@@ -611,8 +623,8 @@ export class SpectrumCanvas {
         ctx.fillStyle = 'rgba(52, 211, 153, 0.84)';
         ctx.fillRect(cx - barW * 0.5, yVal, barW, Math.max(1.5, baseY - yVal));
 
-        // Phase marker: phi_n = atan2(a_n, b_n)
-        const phi = Math.atan2(an, bn);
+        // Standard cosine-reference Fourier phase: c_n cos(n*w*t + phi_n) => phi_n = atan2(-b_n, a_n)
+        const phi = Math.atan2(-bn, an);
         const py = toPhaseY(phi);
         ctx.fillStyle = COLORS.amber;
         ctx.beginPath();
@@ -649,7 +661,7 @@ export class SpectrumCanvas {
       if (this._mode === 'signed') {
         detail = `n=${this._hoverN} (${freqStr}) · b=${bn.toFixed(3)} · a=${an.toFixed(3)}`;
       } else if (isMagPhase) {
-        const deg = mag > ACTIVE_EPS ? `${((Math.atan2(an, bn) * 180) / Math.PI).toFixed(0)}°` : '—';
+        const deg = mag > ACTIVE_EPS ? `${((Math.atan2(-bn, an) * 180) / Math.PI).toFixed(0)}°` : '—';
         detail = `n=${this._hoverN} (${freqStr}) · |c|=${mag.toFixed(3)} · φ=${deg}`;
       } else {
         const dbStr = mag > ACTIVE_EPS ? `${(20 * Math.log10(mag)).toFixed(1)} dB` : '-∞ dB';

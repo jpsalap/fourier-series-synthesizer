@@ -78,6 +78,12 @@ class TestUI(unittest.TestCase):
         self.assertIsNone(self.win.piano_strip.keys._active_midi)
         self.win.stop_playback(smooth=False)
 
+        # Space shortcut must be ignored while a spinbox has focus
+        self.win.freq_spin.setFocus()
+        self.app.processEvents()
+        self.win._on_space_shortcut()
+        self.assertFalse(self.win._is_playing)
+
     def test_epicycles_and_font_caching(self):
         self.assertEqual(self.win.piano_strip.keys._label_font.family(), MONO_FONT)
         self.assertEqual(self.win.epicycle_widget._hud_font.family(), MONO_FONT)

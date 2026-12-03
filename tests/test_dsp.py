@@ -151,6 +151,23 @@ class TestAudioEngineAndStorage(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_patch(bad_inf)
 
+            null_fields = Path(tmp) / "nulls.json"
+            null_fields.write_text(
+                '{"freq": null, "duration": null, "cycles": null, "dc_offset": null, "sine_coef": {"1": 0.5, "2": null}}',
+                encoding="utf-8",
+            )
+            loaded_null = load_patch(null_fields)
+            self.assertIsNone(loaded_null.freq)
+            self.assertIsNone(loaded_null.duration)
+            self.assertIsNone(loaded_null.cycles)
+            self.assertEqual(loaded_null.dc_offset, 0.0)
+            self.assertAlmostEqual(loaded_null.sine_coef[0], 0.5)
+
+            bad_bool = Path(tmp) / "bool.json"
+            bad_bool.write_text('{"freq": true, "sine_coef": {"1": 1.0}}', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_patch(bad_bool)
+
 
 if __name__ == "__main__":
     unittest.main()

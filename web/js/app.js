@@ -353,7 +353,9 @@ class FourierSynthApp {
 
     // Global DSP controls
     this.el.termsInput.addEventListener('input', () => {
-      const n = clamp(Math.round(Number(this.el.termsInput.value) || 1), 1, NUM_HARMONICS);
+      if (this.el.termsInput.value.trim() === '') return;
+      const n = clamp(Math.round(Number(this.el.termsInput.value)), 1, NUM_HARMONICS);
+      if (!Number.isFinite(n)) return;
       this.state.terms = n;
       if (this.state.activePreset) {
         this.applyPreset(this.state.activePreset, false);
@@ -364,20 +366,26 @@ class FourierSynthApp {
     });
 
     this.el.dcInput.addEventListener('input', () => {
+      if (this.el.dcInput.value.trim() === '') return;
       const v = Number(this.el.dcInput.value);
       if (!Number.isFinite(v)) return;
       this.state.dcOffset = clamp(v, -1.0, 1.0);
+      this._setActivePreset(null);
       this._refreshPlotsAndTelemetry();
     });
     this.el.dcInput.addEventListener('change', () => {
       this.el.dcInput.value = this.state.dcOffset.toFixed(2);
     });
 
-    this.el.cyclesInput.addEventListener('change', () => {
-      const c = clamp(Math.round(Number(this.el.cyclesInput.value) || 2), 1, 6);
+    this.el.cyclesInput.addEventListener('input', () => {
+      if (this.el.cyclesInput.value.trim() === '') return;
+      const c = clamp(Math.round(Number(this.el.cyclesInput.value)), 1, 6);
+      if (!Number.isFinite(c)) return;
       this.state.cycles = c;
-      this.el.cyclesInput.value = String(c);
       this._refreshPlotsAndTelemetry();
+    });
+    this.el.cyclesInput.addEventListener('change', () => {
+      this.el.cyclesInput.value = String(this.state.cycles);
     });
 
     this.el.clearAllBtn.addEventListener('click', () => {
@@ -411,12 +419,14 @@ class FourierSynthApp {
       this.el.epiPauseBtn.textContent = nextPaused ? 'Resume' : 'Pause';
     });
     this.el.epiSpeedInput.addEventListener('input', () => {
-      const v = clamp(Number(this.el.epiSpeedInput.value) || 1.0, 0.1, 4.0);
-      this.epicyclesPlot.setSpeed(v);
+      if (this.el.epiSpeedInput.value.trim() === '') return;
+      const v = clamp(Number(this.el.epiSpeedInput.value), 0.1, 4.0);
+      if (Number.isFinite(v)) this.epicyclesPlot.setSpeed(v);
     });
     this.el.epiCirclesInput.addEventListener('input', () => {
-      const c = clamp(Math.round(Number(this.el.epiCirclesInput.value) || 12), 1, 50);
-      this.epicyclesPlot.setMaxCircles(c);
+      if (this.el.epiCirclesInput.value.trim() === '') return;
+      const c = clamp(Math.round(Number(this.el.epiCirclesInput.value)), 1, 50);
+      if (Number.isFinite(c)) this.epicyclesPlot.setMaxCircles(c);
     });
 
     // Piano Octave Controls
@@ -464,22 +474,35 @@ class FourierSynthApp {
     });
 
     this.el.sculptNormBtn.addEventListener('click', () => {
-      let maxVal = 0.0;
+      let maxCoef = 0.0;
       for (let i = 0; i < NUM_HARMONICS; i++) {
-        maxVal = Math.max(maxVal, Math.abs(this.state.sineCoef[i]), Math.abs(this.state.cosCoef[i]));
+        maxCoef = Math.max(maxCoef, Math.abs(this.state.sineCoef[i]), Math.abs(this.state.cosCoef[i]));
       }
-      if (maxVal <= ACTIVE_EPS) {
+      if (maxCoef <= ACTIVE_EPS) {
         this._setStatus('Nothing to normalize — all harmonics are zero.', 'warn');
         return;
       }
-      const scale = 1.0 / maxVal;
+      const { signal } = evaluateFourierSeries(
+        this.state.freq,
+        1,
+        this.state.sineCoef,
+        this.state.cosCoef,
+        0.0
+      );
+      let acPeak = 0.0;
+      for (let i = 0; i < signal.length; i++) {
+        const a = Math.abs(signal[i]);
+        if (a > acPeak) acPeak = a;
+      }
+      if (acPeak <= ACTIVE_EPS) return;
+      const scale = Math.min(1.0 / acPeak, 1.0 / maxCoef);
       for (let i = 0; i < NUM_HARMONICS; i++) {
         this.state.sineCoef[i] = clamp(this.state.sineCoef[i] * scale, -1, 1);
         this.state.cosCoef[i] = clamp(this.state.cosCoef[i] * scale, -1, 1);
       }
       this._setActivePreset(null);
       this._syncAll();
-      this._setStatus('Normalized harmonics so peak coefficient is 1.00.', 'ok');
+      this._setStatus('Normalized harmonics for unit waveform peak amplitude.', 'ok');
     });
 
     // File & Share Actions
@@ -544,10 +567,11 @@ class FourierSynthApp {
       this._refreshBankUI('sine');
     });
     this.el.sineZeroBtn.addEventListener('click', () => {
-      this.state.sineCoef.fill(0);
+      const start = this.state.sineBank * BANK_SIZE;
+      this.state.sineCoef.fill(0, start, start + BANK_SIZE);
       this._setActivePreset(null);
       this._syncAll();
-      this._setStatus('Zeroed all 100 sine harmonics (bₙ).');
+      this._setStatus(`Zeroed sine harmonics b${start + 1} – b${start + BANK_SIZE}.`);
     });
 
     this.el.cosPrevBtn.addEventListener('click', () => this._stepBank('cos', -1));
@@ -557,10 +581,11 @@ class FourierSynthApp {
       this._refreshBankUI('cos');
     });
     this.el.cosZeroBtn.addEventListener('click', () => {
-      this.state.cosCoef.fill(0);
+      const start = this.state.cosBank * BANK_SIZE;
+      this.state.cosCoef.fill(0, start, start + BANK_SIZE);
       this._setActivePreset(null);
       this._syncAll();
-      this._setStatus('Zeroed all 100 cosine harmonics (aₙ).');
+      this._setStatus(`Zeroed cosine harmonics a${start + 1} – a${start + BANK_SIZE}.`);
     });
 
     // Keyboard shortcuts (Space = Play/Stop, QWERTY = Polyphonic Piano when visible)
@@ -721,6 +746,8 @@ class FourierSynthApp {
     this.state.freq = clampedFreq;
     this.el.freqInput.value = String(Number(clampedFreq.toFixed(1)));
     this.el.noteBadge.textContent = name;
+    this._refreshBankUI('sine');
+    this._refreshBankUI('cos');
     this._refreshPlotsAndTelemetry();
 
     this.audio.updateHarmonics(this.state.sineCoef, this.state.cosCoef);
@@ -768,6 +795,11 @@ class FourierSynthApp {
   }
 
   _onKeyUp(e) {
+    const tag = document.activeElement?.tagName;
+    if (e.code === 'Space' && tag !== 'INPUT' && tag !== 'SELECT' && tag !== 'TEXTAREA') {
+      e.preventDefault();
+      return;
+    }
     const key = e.key.toLowerCase();
     const midi = this._pressedQwerty.get(key);
     if (midi !== undefined) {
@@ -862,7 +894,12 @@ class FourierSynthApp {
       cosCoef: this.state.cosCoef,
       freqHz: this.state.freq,
     });
-    this.epicyclesPlot.setHarmonics(this.state.sineCoef, this.state.cosCoef, this.state.dcOffset);
+    this.epicyclesPlot.setHarmonics(
+      this.state.sineCoef,
+      this.state.cosCoef,
+      this.state.dcOffset,
+      this.state.cycles
+    );
     this._updateTelemetry();
   }
 

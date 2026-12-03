@@ -148,6 +148,8 @@ class WaveformCanvas(QWidget):
         t_max = float(self._t_ms[-1]) if len(self._t_ms) > 0 else 1.0
         t_max = max(t_max, 1e-6)
         peak = float(np.max(np.abs(self._signal))) if len(self._signal) > 0 else 0.0
+        if self._ideal is not None and len(self._ideal) > 0:
+            peak = max(peak, float(np.max(np.abs(self._ideal))))
         y_bound = max(1.15, peak * 1.18)
 
         def map_x(t_val: float) -> float:
