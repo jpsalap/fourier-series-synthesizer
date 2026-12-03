@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Fourier Series Synthesizer</title>
+  <meta name="description" content="Interactive 100-harmonic Fourier Series Synthesizer with real-time Web Audio, 3-mode harmonic spectrum, epicycles visualizer, polyphonic piano, and shareable patches." />
+  <link rel="icon" type="image/png" href="./icon.png" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Header / Transport Card -->
+    <header class="card header-card">
+      <div class="brand-group">
+        <img class="brand-icon" src="./icon.png" alt="Fourier Series Synthesizer" width="34" height="34" />
+        <div class="brand-text">
+          <h1 class="brand-title">Fourier Series Synthesizer</h1>
+          <p class="brand-formula">f(t) = a₀ + Σ [aₙ cos(nωt) + bₙ sin(nωt)]</p>
+        </div>
+      </div>
+
+      <div class="transport-group">
+        <label class="field-group" title="Fundamental frequency f₀ (55 – 2200 Hz)">
+          <span class="field-label">Freq</span>
+          <div class="input-with-unit">
+            <input id="freq-input" type="number" min="55" max="2200" step="1" value="440" />
+            <span class="unit">Hz</span>
+          </div>
+          <span id="note-badge" class="note-badge">A4</span>
+        </label>
+
+        <label class="field-group" title="Playback / WAV export duration (0.2 – 10.0 s)">
+          <span class="field-label">Dur</span>
+          <div class="input-with-unit">
+            <input id="dur-input" type="number" min="0.2" max="10.0" step="0.1" value="2.0" />
+            <span class="unit">s</span>
+          </div>
+        </label>
+
+        <button id="loop-btn" class="pill-btn toggle-btn" type="button" aria-pressed="false" title="Continuous loop playback">
+          ∞ Loop
+        </button>
+
+        <label class="field-group vol-group" title="Master output volume">
+          <span class="field-label">Vol</span>
+          <input id="vol-slider" class="vol-slider" type="range" min="0" max="100" step="1" value="50" />
+          <span id="vol-value" class="mono-readout">50%</span>
+        </label>
+
+        <button id="play-btn" class="play-btn" type="button" title="Play or stop synthesized tone (Space)">
+          ▶ Play
+        </button>
+      </div>
+    </header>
+
+    <!-- Presets & Global Controls Card -->
+    <section class="card controls-card" aria-label="Waveform Presets and Parameters">
+      <div class="controls-left">
+        <span class="group-label">Presets</span>
+        <div class="pill-group" role="group" aria-label="Waveform Presets">
+          <button class="pill-btn preset-btn" type="button" data-preset="sine">Sine</button>
+          <button class="pill-btn preset-btn" type="button" data-preset="cosine">Cosine</button>
+          <button class="pill-btn preset-btn" type="button" data-preset="triangle">Triangle</button>
+          <button class="pill-btn preset-btn" type="button" data-preset="sawtooth">Sawtooth</button>
+          <button class="pill-btn preset-btn" type="button" data-preset="square">Square</button>
+        </div>
+
+        <span class="v-sep" aria-hidden="true"></span>
+
+        <button id="piano-toggle-btn" class="pill-btn toggle-btn" type="button" aria-pressed="false" title="Toggle playable polyphonic piano keyboard">
+          ♪ Piano
+        </button>
+        <button id="ideal-toggle-btn" class="pill-btn toggle-btn amber-toggle" type="button" aria-pressed="false" title="Overlay analytical ideal waveform & RMS error">
+          Ideal
+        </button>
+      </div>
+
+      <div class="controls-right">
+        <label class="field-group" title="Number of Fourier terms N for preset generation (1 – 100)">
+          <span class="field-label">Terms (N)</span>
+          <input id="terms-input" type="number" min="1" max="100" step="1" value="25" />
+        </label>
+
+        <label class="field-group" title="DC offset a₀ (-1.00 to +1.00)">
+          <span class="field-label">DC (a₀)</span>
+          <input id="dc-input" type="number" min="-1.0" max="1.0" step="0.05" value="0.00" />
+        </label>
+
+        <label class="field-group" title="Number of fundamental periods displayed in the waveform plot">
+          <span class="field-label">Cycles</span>
+          <input id="cycles-input" type="number" min="1" max="6" step="1" value="2" />
+        </label>
+
+        <button id="clear-all-btn" class="pill-btn danger-ghost-btn" type="button" title="Reset all 100 harmonics and DC offset to zero">
+          Clear All
+        </button>
+      </div>
+    </section>
+
+    <!-- Visualization Card (Waveform + Spectrum OR Epicycles) -->
+    <section class="card plot-card" aria-label="Signal Visualization">
+      <div class="plot-toolbar">
+        <div class="segmented-control" role="tablist" aria-label="Visualization View">
+          <button id="view-plots-btn" class="seg-btn active" type="button" role="tab" aria-selected="true">
+            Waveform + Spectrum
+          </button>
+          <button id="view-epicycles-btn" class="seg-btn" type="button" role="tab" aria-selected="false">
+            Epicycles
+          </button>
+        </div>
+
+        <!-- Spectrum Mode Controls (visible in Waveform + Spectrum view) -->
+        <div id="spectrum-controls" class="plot-subcontrols">
+          <span class="group-label">Spectrum</span>
+          <div class="segmented-control" role="group" aria-label="Spectrum Display Mode">
+            <button class="seg-btn spec-mode-btn active" type="button" data-mode="signed">Signed</button>
+            <button class="seg-btn spec-mode-btn" type="button" data-mode="mag_phase">Mag &amp; Phase</button>
+            <button class="seg-btn spec-mode-btn" type="button" data-mode="db">Log (dB)</button>
+          </div>
+        </div>
+
+        <!-- Epicycles Controls (visible in Epicycles view) -->
+        <div id="epicycles-controls" class="plot-subcontrols hidden">
+          <button id="epi-pause-btn" class="pill-btn" type="button">Pause</button>
+          <label class="field-group" title="Animation speed multiplier">
+            <span class="field-label">Speed</span>
+            <div class="input-with-unit">
+              <input id="epi-speed-input" type="number" min="0.1" max="4.0" step="0.1" value="1.0" />
+              <span class="unit">x</span>
+            </div>
+          </label>
+          <label class="field-group" title="Maximum number of rotating phasor circles (1 – 50)">
+            <span class="field-label">Circles</span>
+            <input id="epi-circles-input" type="number" min="1" max="50" step="1" value="12" />
+          </label>
+        </div>
+      </div>
+
+      <div id="plots-grid" class="plots-grid">
+        <div class="canvas-wrap">
+          <canvas id="waveform-canvas"></canvas>
+        </div>
+        <div class="canvas-wrap">
+          <canvas id="spectrum-canvas"></canvas>
+        </div>
+      </div>
+
+      <div id="epicycles-wrap" class="epicycles-wrap hidden">
+        <canvas id="epicycles-canvas"></canvas>
+      </div>
+    </section>
+
+    <!-- Collapsible Playable Piano Card -->
+    <section id="piano-card" class="card piano-card hidden" aria-label="Playable Piano Keyboard">
+      <div class="piano-header">
+        <div class="piano-title-group">
+          <span class="piano-title">Playable Piano</span>
+          <span class="piano-sub">Polyphonic · Click, drag, or press QWERTY keys (A–K)</span>
+        </div>
+        <div class="piano-octave-controls">
+          <button id="oct-down-btn" class="icon-btn" type="button" title="Shift octave down">◀</button>
+          <span id="oct-range-label" class="mono-badge">C4 – C6</span>
+          <button id="oct-up-btn" class="icon-btn" type="button" title="Shift octave up">▶</button>
+        </div>
+      </div>
+      <div class="piano-canvas-wrap">
+        <canvas id="piano-canvas"></canvas>
+      </div>
+    </section>
+
+    <!-- Mixer Utility Bar (Sculpt + File/Share) -->
+    <section class="utility-bar" aria-label="Harmonic Sculpting and File Actions">
+      <div class="utility-group">
+        <span class="group-label">Sculpt</span>
+        <button id="sculpt-odd-btn" class="pill-btn" type="button" title="Zero all even harmonics (keep odd harmonics)">Odd Only</button>
+        <button id="sculpt-even-btn" class="pill-btn" type="button" title="Zero all odd harmonics (keep even harmonics)">Even Only</button>
+        <button id="sculpt-rand-btn" class="pill-btn" type="button" title="Generate a musical random harmonic timbre">Randomize</button>
+        <button id="sculpt-norm-btn" class="pill-btn" type="button" title="Scale active harmonics so the largest coefficient is 1.00">Normalize</button>
+      </div>
+
+      <div class="utility-group">
+        <span class="group-label">File</span>
+        <button id="load-patch-btn" class="pill-btn" type="button" title="Load a desktop-compatible .json patch">Load Patch</button>
+        <button id="save-patch-btn" class="pill-btn" type="button" title="Save current harmonics as a .json patch">Save Patch</button>
+        <button id="export-wav-btn" class="pill-btn" type="button" title="Render and download a 16-bit PCM .wav file">Export WAV</button>
+        <button id="share-link-btn" class="pill-btn share-btn" type="button" title="Copy a direct shareable URL containing this exact patch">Share Link</button>
+        <input id="patch-file-input" type="file" accept=".json,application/json" class="hidden" />
+      </div>
+    </section>
+
+    <!-- Dual 10-Channel Harmonic Fader Banks -->
+    <section class="banks-grid" aria-label="Harmonic Coefficient Fader Banks">
+      <!-- Sine Harmonics Card -->
+      <div class="card bank-card sine-bank">
+        <div class="bank-header">
+          <div class="bank-title-row">
+            <span class="accent-dot cyan-dot"></span>
+            <h2 class="bank-title">Sine Harmonics <span class="bank-sym">(bₙ)</span></h2>
+            <span id="sine-active-badge" class="count-badge">1 active</span>
+          </div>
+          <div class="bank-nav">
+            <button id="sine-prev-btn" class="icon-btn" type="button" title="Previous 10 harmonics">◀</button>
+            <select id="sine-bank-select" class="bank-select" aria-label="Sine harmonic range"></select>
+            <button id="sine-next-btn" class="icon-btn" type="button" title="Next 10 harmonics">▶</button>
+            <button id="sine-zero-btn" class="pill-btn subtle-btn" type="button" title="Zero all 100 sine harmonics">Zero</button>
+          </div>
+        </div>
+        <div id="sine-faders" class="faders-row"></div>
+      </div>
+
+      <!-- Cosine Harmonics Card -->
+      <div class="card bank-card cos-bank">
+        <div class="bank-header">
+          <div class="bank-title-row">
+            <span class="accent-dot violet-dot"></span>
+            <h2 class="bank-title">Cosine Harmonics <span class="bank-sym">(aₙ)</span></h2>
+            <span id="cos-active-badge" class="count-badge">0 active</span>
+          </div>
+          <div class="bank-nav">
+            <button id="cos-prev-btn" class="icon-btn" type="button" title="Previous 10 harmonics">◀</button>
+            <select id="cos-bank-select" class="bank-select" aria-label="Cosine harmonic range"></select>
+            <button id="cos-next-btn" class="icon-btn" type="button" title="Next 10 harmonics">▶</button>
+            <button id="cos-zero-btn" class="pill-btn subtle-btn" type="button" title="Zero all 100 cosine harmonics">Zero</button>
+          </div>
+        </div>
+        <div id="cos-faders" class="faders-row"></div>
+      </div>
+    </section>
+
+    <!-- Footer Status Bar -->
+    <footer class="status-bar">
+      <div id="status-message" class="status-left">Ready · Double-click any fader to reset to 0.00</div>
+      <div id="status-telemetry" class="status-right">440.0 Hz (A4) · 1 sin / 0 cos · Peak 1.00 · Vol 50%</div>
+    </footer>
+  </div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

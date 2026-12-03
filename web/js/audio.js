@@ -1,0 +1,284 @@
+/**
+ * Native Web Audio API synthesizer powered by hardware-accelerated PeriodicWave
+ * with click-free parameter smoothing and full polyphonic piano voice support.
+ */
+
+import { ACTIVE_EPS, NUM_HARMONICS, estimateAudiblePeak } from './dsp.js';
+
+export class WebAudioEngine {
+  constructor() {
+    this.ctx = null;
+    this.masterGain = null;
+
+    this._mainOsc = null;
+    this._mainGain = null;
+    this._mainStopTimer = null;
+    this._isPlayingMain = false;
+    this._looping = false;
+
+    /** @type {Map<number, {osc: OscillatorNode, gain: GainNode}>} */
+    this._pianoVoices = new Map();
+
+    this._freq = 440.0;
+    this._volume = 0.5;
+    this._sineCoef = new Float64Array(NUM_HARMONICS);
+    this._cosCoef = new Float64Array(NUM_HARMONICS);
+    this._periodicWave = null;
+    this._normScale = 1.0;
+
+    this.onMainPlaybackEnded = null;
+  }
+
+  get sampleRate() {
+    return this.ctx ? this.ctx.sampleRate : 44100;
+  }
+
+  get isPlaying() {
+    return this._isPlayingMain;
+  }
+
+  _ensureContext() {
+    if (!this.ctx) {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      this.ctx = new AudioCtx();
+      this.masterGain = this.ctx.createGain();
+      this.masterGain.gain.value = this._volume * 0.85;
+      this.masterGain.connect(this.ctx.destination);
+      this._rebuildPeriodicWave();
+    }
+    if (this.ctx.state === 'suspended') {
+      this.ctx.resume();
+    }
+  }
+
+  preflightCheck(freqHz, volume, sineCoef, cosCoef) {
+    if (volume <= 0) {
+      return 'Volume is muted (0%) — turn up Vol to hear audio.';
+    }
+    let hasActive = false;
+    for (let i = 0; i < NUM_HARMONICS; i++) {
+      if (Math.abs(sineCoef[i]) > ACTIVE_EPS || Math.abs(cosCoef[i]) > ACTIVE_EPS) {
+        hasActive = true;
+        break;
+      }
+    }
+    if (!hasActive) {
+      return 'Signal is silent — raise a fader or select a preset.';
+    }
+    const nyquist = this.sampleRate * 0.5;
+    const maxAudible = Math.min(NUM_HARMONICS, Math.floor((nyquist - 1e-6) / freqHz));
+    let hasAudible = false;
+    for (let i = 0; i < maxAudible; i++) {
+      if (Math.abs(sineCoef[i]) > ACTIVE_EPS || Math.abs(cosCoef[i]) > ACTIVE_EPS) {
+        hasAudible = true;
+        break;
+      }
+    }
+    if (!hasAudible) {
+      return `All active harmonics exceed Nyquist (${(nyquist / 1000).toFixed(2)} kHz) — lower frequency or use lower harmonics.`;
+    }
+    return null;
+  }
+
+  _rebuildPeriodicWave() {
+    if (!this.ctx) return;
+    const real = new Float32Array(NUM_HARMONICS + 1);
+    const imag = new Float32Array(NUM_HARMONICS + 1);
+    const peak = estimateAudiblePeak(this._sineCoef, this._cosCoef, this._freq, this.ctx.sampleRate);
+    this._normScale = peak > 1.0 ? 1.0 / peak : 1.0;
+
+    // Web Audio PeriodicWave: x(t) = sum_{n=1..N} [ real[n]*cos(n*w*t) + imag[n]*sin(n*w*t) ]
+    for (let n = 1; n <= NUM_HARMONICS; n++) {
+      real[n] = this._cosCoef[n - 1] * this._normScale;
+      imag[n] = this._sineCoef[n - 1] * this._normScale;
+    }
+
+    this._periodicWave = this.ctx.createPeriodicWave(real, imag, { disableNormalization: true });
+
+    if (this._mainOsc) {
+      this._mainOsc.setPeriodicWave(this._periodicWave);
+    }
+    for (const voice of this._pianoVoices.values()) {
+      voice.osc.setPeriodicWave(this._periodicWave);
+    }
+  }
+
+  updateHarmonics(sineCoef, cosCoef) {
+    this._sineCoef.set(sineCoef);
+    this._cosCoef.set(cosCoef);
+    if (this.ctx) {
+      this._rebuildPeriodicWave();
+    }
+  }
+
+  updateFrequency(freqHz) {
+    this._freq = freqHz;
+    if (this.ctx && this._mainOsc) {
+      const now = this.ctx.currentTime;
+      this._mainOsc.frequency.setTargetAtTime(freqHz, now, 0.012);
+    }
+  }
+
+  updateVolume(volume) {
+    this._volume = volume;
+    if (this.ctx && this.masterGain) {
+      const now = this.ctx.currentTime;
+      this.masterGain.gain.setTargetAtTime(volume * 0.85, now, 0.015);
+    }
+  }
+
+  setLooping(looping, remainingDurationSec = 2.0) {
+    this._looping = Boolean(looping);
+    if (!this._isPlayingMain) return;
+    if (this._mainStopTimer) {
+      clearTimeout(this._mainStopTimer);
+      this._mainStopTimer = null;
+    }
+    if (!this._looping) {
+      this._mainStopTimer = setTimeout(() => {
+        this.stopMain(true);
+      }, Math.max(100, remainingDurationSec * 1000));
+    }
+  }
+
+  startMain(freqHz, durationSec, volume, sineCoef, cosCoef, looping = false) {
+    const err = this.preflightCheck(freqHz, volume, sineCoef, cosCoef);
+    if (err) return err;
+
+    this.stopMain(false);
+    this._freq = freqHz;
+    this._volume = volume;
+    this._sineCoef.set(sineCoef);
+    this._cosCoef.set(cosCoef);
+    this._looping = Boolean(looping);
+
+    this._ensureContext();
+    this._rebuildPeriodicWave();
+
+    const now = this.ctx.currentTime;
+    this.masterGain.gain.setTargetAtTime(volume * 0.85, now, 0.01);
+
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.frequency.setValueAtTime(freqHz, now);
+    osc.setPeriodicWave(this._periodicWave);
+
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(1.0, now + 0.015);
+
+    osc.connect(gain);
+    gain.connect(this.masterGain);
+    osc.start(now);
+
+    this._mainOsc = osc;
+    this._mainGain = gain;
+    this._isPlayingMain = true;
+
+    if (!this._looping) {
+      this._mainStopTimer = setTimeout(() => {
+        this.stopMain(true);
+      }, Math.max(120, durationSec * 1000));
+    }
+    return null;
+  }
+
+  stopMain(smooth = true) {
+    if (this._mainStopTimer) {
+      clearTimeout(this._mainStopTimer);
+      this._mainStopTimer = null;
+    }
+
+    const osc = this._mainOsc;
+    const gain = this._mainGain;
+    const wasPlaying = this._isPlayingMain;
+    this._mainOsc = null;
+    this._mainGain = null;
+    this._isPlayingMain = false;
+
+    if (osc && gain && this.ctx) {
+      const now = this.ctx.currentTime;
+      try {
+        gain.gain.cancelScheduledValues(now);
+        if (smooth) {
+          gain.gain.setValueAtTime(Math.max(0.0001, gain.gain.value), now);
+          gain.gain.linearRampToValueAtTime(0.0001, now + 0.02);
+          osc.stop(now + 0.025);
+        } else {
+          osc.stop(now);
+        }
+      } catch {
+        // Ignore already-stopped oscillator
+      }
+    }
+
+    if (wasPlaying && this.onMainPlaybackEnded) {
+      this.onMainPlaybackEnded();
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Polyphonic Piano Voices (Chords!)
+  // ------------------------------------------------------------------
+  noteOn(midi, freqHz) {
+    const err = this.preflightCheck(freqHz, this._volume, this._sineCoef, this._cosCoef);
+    if (err) return err;
+
+    this._ensureContext();
+    if (!this._periodicWave) this._rebuildPeriodicWave();
+
+    if (this._pianoVoices.has(midi)) {
+      this.noteOff(midi);
+    }
+
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.frequency.setValueAtTime(freqHz, now);
+    osc.setPeriodicWave(this._periodicWave);
+
+    // Gentle per-voice headroom scaling so multi-note chords stay clean
+    const voiceLevel = 0.72 / Math.sqrt(Math.max(1, this._pianoVoices.size + 1));
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(voiceLevel, now + 0.015);
+
+    osc.connect(gain);
+    gain.connect(this.masterGain);
+    osc.start(now);
+
+    this._pianoVoices.set(midi, { osc, gain });
+    this._rebalancePianoVoices();
+    return null;
+  }
+
+  noteOff(midi) {
+    const voice = this._pianoVoices.get(midi);
+    if (!voice || !this.ctx) return;
+    this._pianoVoices.delete(midi);
+
+    const now = this.ctx.currentTime;
+    try {
+      voice.gain.gain.cancelScheduledValues(now);
+      voice.gain.gain.setValueAtTime(Math.max(0.0001, voice.gain.gain.value), now);
+      voice.gain.gain.linearRampToValueAtTime(0.0001, now + 0.035);
+      voice.osc.stop(now + 0.04);
+    } catch {
+      // Ignore already-stopped voice
+    }
+    this._rebalancePianoVoices();
+  }
+
+  releaseAllNotes() {
+    for (const midi of Array.from(this._pianoVoices.keys())) {
+      this.noteOff(midi);
+    }
+  }
+
+  _rebalancePianoVoices() {
+    if (!this.ctx || this._pianoVoices.size === 0) return;
+    const now = this.ctx.currentTime;
+    const level = 0.72 / Math.sqrt(this._pianoVoices.size);
+    for (const voice of this._pianoVoices.values()) {
+      voice.gain.gain.setTargetAtTime(level, now, 0.02);
+    }
+  }
+}
