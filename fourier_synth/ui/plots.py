@@ -1,6 +1,5 @@
-# ------------------------------------------------------
-# -------------------- mplwidget.py --------------------
-# ------------------------------------------------------
+"""Dark-themed dual Matplotlib canvas showing time-domain waveform and harmonic spectrum."""
+
 import numpy as np
 from PySide6.QtWidgets import QSizePolicy, QVBoxLayout, QWidget
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
@@ -8,26 +7,27 @@ from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 
+from fourier_synth.dsp import ACTIVE_EPS, NUM_HARMONICS
+from fourier_synth.theme import (
+    ACCENT_AMBER,
+    ACCENT_CYAN,
+    ACCENT_EMERALD,
+    ACCENT_VIOLET,
+    BG_CARD,
+    BG_PLOT,
+    GRID_COLOR,
+    SPINE_COLOR,
+    TEXT_MUTED,
+    TEXT_PRIMARY,
+    ZERO_LINE,
+)
 
-BG_CARD = "#161b22"
-BG_PLOT = "#0d1117"
-GRID_COLOR = "#21262d"
-SPINE_COLOR = "#30363d"
-TEXT_PRIMARY = "#e6edf3"
-TEXT_MUTED = "#8b949e"
-ACCENT_CYAN = "#38bdf8"
-ACCENT_VIOLET = "#a78bfa"
-ACCENT_EMERALD = "#34d399"
-ACCENT_AMBER = "#fbbf24"
-ZERO_LINE = "#484f58"
 
-MAX_HARMONICS = 100
-ACTIVE_EPS = 1e-4
 DB_FLOOR = -60.0
 
 
-class MplWidget(QWidget):
-    """Dark-themed dual Matplotlib canvas showing time-domain waveform and harmonic spectrum."""
+class SignalPlotsWidget(QWidget):
+    """Dual Matplotlib canvas showing time-domain waveform and 3-mode harmonic spectrum."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -44,9 +44,6 @@ class MplWidget(QWidget):
         self.ax_spec = self.figure.add_subplot(gs[0, 1])
         self.ax_phase = self.ax_spec.twinx()
         self.figure.subplots_adjust(left=0.065, right=0.975, top=0.85, bottom=0.22)
-
-        # Backwards-compatible alias
-        self.canvas.axes = self.ax_wave
 
         self._spectrum_mode = "signed"
         self._wave_fill = None
@@ -84,7 +81,6 @@ class MplWidget(QWidget):
         ax.spines["right"].set_visible(False)
 
     def _init_axes(self):
-        # Time-domain axis
         self._style_axis(self.ax_wave, "Time-Domain Waveform", "Time (ms)", "Amplitude")
         self.ax_wave.axhline(0.0, color=ZERO_LINE, linewidth=0.9, linestyle="--", zorder=1)
         (self._ideal_line,) = self.ax_wave.plot(
@@ -117,64 +113,33 @@ class MplWidget(QWidget):
         )
         self._error_badge.set_visible(False)
 
-        # Harmonic spectrum axis — pre-allocate bar patches for all 3 modes
         self._style_axis(self.ax_spec, "Harmonic Coefficients", "Harmonic (n)", "Coefficient")
         self._spec_zero_line = self.ax_spec.axhline(
             0.0, color=ZERO_LINE, linewidth=0.9, linestyle="--", zorder=1
         )
 
-        n_idx = np.arange(1, MAX_HARMONICS + 1, dtype=np.float64)
-        zeros = np.zeros(MAX_HARMONICS, dtype=np.float64)
+        n_idx = np.arange(1, NUM_HARMONICS + 1, dtype=np.float64)
+        zeros = np.zeros(NUM_HARMONICS, dtype=np.float64)
 
-        # Mode 1: Signed (a_n, b_n)
         bar_w = 0.40
         self._sin_bars = self.ax_spec.bar(
-            n_idx - bar_w / 2,
-            zeros,
-            width=bar_w,
-            color=ACCENT_CYAN,
-            alpha=0.9,
-            label=r"Sine ($b_n$)",
-            zorder=3,
+            n_idx - bar_w / 2, zeros, width=bar_w, color=ACCENT_CYAN, alpha=0.9, zorder=3
         )
         self._cos_bars = self.ax_spec.bar(
-            n_idx + bar_w / 2,
-            zeros,
-            width=bar_w,
-            color=ACCENT_VIOLET,
-            alpha=0.9,
-            label=r"Cosine ($a_n$)",
-            zorder=3,
+            n_idx + bar_w / 2, zeros, width=bar_w, color=ACCENT_VIOLET, alpha=0.9, zorder=3
         )
-
-        # Mode 2: Magnitude & Phase
         self._mag_bars = self.ax_spec.bar(
-            n_idx,
-            zeros,
-            width=0.58,
-            color=ACCENT_EMERALD,
-            alpha=0.88,
-            label=r"Mag ($|c_n|$)",
-            zorder=3,
+            n_idx, zeros, width=0.58, color=ACCENT_EMERALD, alpha=0.88, zorder=3
         )
         for b in self._mag_bars:
             b.set_visible(False)
 
-        # Mode 3: Log dB spectrum (rising from DB_FLOOR)
         self._db_bars = self.ax_spec.bar(
-            n_idx,
-            zeros,
-            bottom=DB_FLOOR,
-            width=0.58,
-            color=ACCENT_CYAN,
-            alpha=0.88,
-            label="Level (dB)",
-            zorder=3,
+            n_idx, zeros, bottom=DB_FLOOR, width=0.58, color=ACCENT_CYAN, alpha=0.88, zorder=3
         )
         for b in self._db_bars:
             b.set_visible(False)
 
-        # Secondary axis for Phase (radians)
         self.ax_phase.set_ylabel("Phase (rad)", color=ACCENT_AMBER, fontsize=8.5, labelpad=6)
         self.ax_phase.set_ylim(-np.pi * 1.12, np.pi * 1.12)
         self.ax_phase.set_yticks([-np.pi, -np.pi / 2, 0.0, np.pi / 2, np.pi])
@@ -186,18 +151,10 @@ class MplWidget(QWidget):
         self.ax_phase.spines["right"].set_color(SPINE_COLOR)
         self.ax_phase.spines["right"].set_linewidth(0.9)
         (self._phase_line,) = self.ax_phase.plot(
-            [],
-            [],
-            color=ACCENT_AMBER,
-            marker="o",
-            markersize=4.5,
-            linestyle="none",
-            alpha=0.95,
-            label=r"Phase ($\phi_n$)",
-            zorder=5,
+            [], [], color=ACCENT_AMBER, marker="o", markersize=4.5,
+            linestyle="none", alpha=0.95, zorder=5,
         )
         self.ax_phase.set_visible(False)
-
         self._rebuild_legend("signed")
 
     def _rebuild_legend(self, mode: str):
@@ -240,10 +197,8 @@ class MplWidget(QWidget):
         if mode not in ("signed", "mag_phase", "db") or mode == self._spectrum_mode:
             return
         self._spectrum_mode = mode
-        if mode == "mag_phase":
-            self.figure.subplots_adjust(left=0.065, right=0.92, top=0.85, bottom=0.22)
-        else:
-            self.figure.subplots_adjust(left=0.065, right=0.975, top=0.85, bottom=0.22)
+        right = 0.92 if mode == "mag_phase" else 0.975
+        self.figure.subplots_adjust(left=0.065, right=right, top=0.85, bottom=0.22)
         self._rebuild_legend(mode)
 
     def update_plots(
@@ -259,7 +214,6 @@ class MplWidget(QWidget):
     ):
         t_ms = t_seconds * 1000.0
 
-        # --- Update Time-Domain Waveform ---
         self._wave_glow.set_data(t_ms, signal)
         self._wave_line.set_data(t_ms, signal)
 
@@ -304,18 +258,16 @@ class MplWidget(QWidget):
             loc="left",
         )
 
-        # --- Update Harmonic Spectrum in-place ---
         mag = np.hypot(cos_coef, sine_coef)
         nz = np.flatnonzero(
             (np.abs(sine_coef) > ACTIVE_EPS) | (np.abs(cos_coef) > ACTIVE_EPS)
         )
         max_nz = int(nz[-1]) + 1 if len(nz) > 0 else 0
-        visible_end = max(10, min(MAX_HARMONICS, max_nz))
+        visible_end = max(10, min(NUM_HARMONICS, max_nz))
 
         mode = self._spectrum_mode
         show_signed = mode == "signed"
         show_mag = mode == "mag_phase"
-        show_db = mode == "db"
 
         self.ax_phase.set_visible(show_mag)
         self._spec_zero_line.set_visible(show_signed)
@@ -325,7 +277,7 @@ class MplWidget(QWidget):
                 "Harmonic Coefficients", color=TEXT_PRIMARY, fontsize=10.5, fontweight="bold", pad=10, loc="left"
             )
             self.ax_spec.set_ylabel("Coefficient", color=TEXT_MUTED, fontsize=8.5, labelpad=6)
-            for i in range(MAX_HARMONICS):
+            for i in range(NUM_HARMONICS):
                 vis = i < visible_end
                 self._sin_bars[i].set_visible(vis)
                 self._cos_bars[i].set_visible(vis)
@@ -349,7 +301,7 @@ class MplWidget(QWidget):
                 "Magnitude & Phase", color=TEXT_PRIMARY, fontsize=10.5, fontweight="bold", pad=10, loc="left"
             )
             self.ax_spec.set_ylabel(r"Magnitude ($|c_n|$)", color=TEXT_MUTED, fontsize=8.5, labelpad=6)
-            for i in range(MAX_HARMONICS):
+            for i in range(NUM_HARMONICS):
                 vis = i < visible_end
                 self._sin_bars[i].set_visible(False)
                 self._cos_bars[i].set_visible(False)
@@ -368,7 +320,7 @@ class MplWidget(QWidget):
             mag_peak = max(1.05, float(np.max(mag[:visible_end])) * 1.18)
             self.ax_spec.set_ylim(0.0, mag_peak)
 
-        else:  # show_db
+        else:
             self.ax_spec.set_title(
                 "Log Magnitude Spectrum", color=TEXT_PRIMARY, fontsize=10.5, fontweight="bold", pad=10, loc="left"
             )
@@ -376,7 +328,7 @@ class MplWidget(QWidget):
             db_vals = 20.0 * np.log10(np.maximum(mag[:visible_end], 10.0 ** (DB_FLOOR / 20.0)))
             db_vals = np.clip(db_vals, DB_FLOOR, 12.0)
 
-            for i in range(MAX_HARMONICS):
+            for i in range(NUM_HARMONICS):
                 vis = i < visible_end
                 self._sin_bars[i].set_visible(False)
                 self._cos_bars[i].set_visible(False)

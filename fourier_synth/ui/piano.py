@@ -1,15 +1,12 @@
-import sys
+"""Custom-painted 2-octave playable piano strip with glissando and QWERTY input."""
+
+from __future__ import annotations
 
 from PySide6.QtCore import QRectF, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QWidget
 
-
-MONO_FONT = (
-    "Menlo" if sys.platform == "darwin"
-    else "Consolas" if sys.platform == "win32"
-    else "DejaVu Sans Mono"
-)
+from fourier_synth.theme import MONO_FONT
 
 
 NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
@@ -73,7 +70,7 @@ class PianoKeysCanvas(QWidget):
 
     @property
     def end_midi(self) -> int:
-        return self.start_midi + self.num_octaves * 12  # inclusive top C
+        return self.start_midi + self.num_octaves * 12
 
     def set_base_octave(self, octave: int):
         octave = max(2, min(5, octave))
@@ -129,7 +126,6 @@ class PianoKeysCanvas(QWidget):
                     self._black_rects.append((m, QRectF(bx, 0.5, black_w, black_h)))
 
     def _hit_test(self, pos) -> int | None:
-        # Check black keys first because they sit on top of white keys
         for midi, rect in self._black_rects:
             if rect.contains(pos):
                 return midi
@@ -170,30 +166,26 @@ class PianoKeysCanvas(QWidget):
         self._compute_key_rects()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-
         painter.setFont(self._label_font)
 
-        # Draw white keys
         for midi, rect in self._white_rects:
             is_active = midi == self._active_midi
             path = QPainterPath()
             path.addRoundedRect(rect, 3.0, 3.0)
 
             fill = QColor("#38bdf8") if is_active else QColor("#d0d7de")
-            border = QColor("#0d1117")
             painter.fillPath(path, QBrush(fill))
-            painter.setPen(QPen(border, 1.0))
+            painter.setPen(QPen(QColor("#0d1117"), 1.0))
             painter.drawPath(path)
 
             semitone = midi - self.start_midi
             key_hint = SEMITONE_KEY_LABELS.get(semitone)
             if midi % 12 == 0:
-                text = midi_to_name(midi)
                 painter.setPen(QColor("#062118") if is_active else QColor("#30363d"))
                 painter.drawText(
                     QRectF(rect.x(), rect.bottom() - 18, rect.width(), 16),
                     Qt.AlignmentFlag.AlignCenter,
-                    text,
+                    midi_to_name(midi),
                 )
             elif key_hint:
                 painter.setPen(QColor("#062118") if is_active else QColor("#6e7681"))
@@ -203,7 +195,6 @@ class PianoKeysCanvas(QWidget):
                     key_hint,
                 )
 
-        # Draw black keys on top
         for midi, rect in self._black_rects:
             is_active = midi == self._active_midi
             path = QPainterPath()
@@ -242,7 +233,6 @@ class PianoStripWidget(QFrame):
         row.setContentsMargins(12, 8, 12, 8)
         row.setSpacing(10)
 
-        # Compact octave stepper on the left
         self.oct_down_btn = QPushButton("◀")
         self.oct_down_btn.setProperty("class", "navBtn")
         self.oct_down_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -308,7 +298,6 @@ class PianoStripWidget(QFrame):
         if midi in self._held_key_midis:
             self._held_key_midis.remove(midi)
         if self._held_key_midis:
-            # Last-note priority: smoothly return to the previously held key
             self.keys.press_midi(self._held_key_midis[-1])
         else:
             self.keys.release_midi(midi)
