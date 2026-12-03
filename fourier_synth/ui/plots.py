@@ -86,6 +86,11 @@ class WaveformCanvas(QWidget):
         self._freq_hz = 440.0
         self._rms_error: float | None = None
         self._energy_pct: float | None = None
+        self._data_version = 0
+        self._cached_geom_key: tuple[int, float, float] | None = None
+        self._cached_poly: QPolygonF | None = None
+        self._cached_fill: QPainterPath | None = None
+        self._cached_ideal: QPainterPath | None = None
 
         self._title_font = QFont(UI_FONT, 10, QFont.Weight.Bold)
         self._label_font = QFont(UI_FONT, 8)
@@ -106,6 +111,8 @@ class WaveformCanvas(QWidget):
         self._freq_hz = float(freq_hz)
         self._rms_error = rms_error
         self._energy_pct = energy_pct
+        self._data_version += 1
+        self._cached_geom_key = None
         self.update()
 
     def paintEvent(self, _event):
@@ -225,60 +232,71 @@ class WaveformCanvas(QWidget):
 
         n_pts = len(self._t_ms)
         if n_pts > 1:
-            xs = px0 + (self._t_ms / t_max) * pw
-            ys = py0 + (1.0 - (self._signal + y_bound) / (2.0 * y_bound)) * ph
-            zero_y = map_y(0.0)
+            geom_key = (self._data_version, w, h)
+            if self._cached_geom_key != geom_key:
+                xs = px0 + (self._t_ms / t_max) * pw
+                ys = py0 + (1.0 - (self._signal + y_bound) / (2.0 * y_bound)) * ph
+                zero_y = map_y(0.0)
 
-            # Decimate lightly only if far denser than 2x pixel width to keep QPainter <0.5 ms
-            stride = max(1, n_pts // max(400, int(pw * 2)))
-            xs_d = xs[::stride]
-            ys_d = ys[::stride]
-            if xs_d[-1] != xs[-1]:
-                xs_d = np.append(xs_d, xs[-1])
-                ys_d = np.append(ys_d, ys[-1])
+                # Decimate lightly only if far denser than 2x pixel width to keep QPainter <0.5 ms
+                stride = max(1, n_pts // max(400, int(pw * 2)))
+                xs_d = xs[::stride]
+                ys_d = ys[::stride]
+                if xs_d[-1] != xs[-1]:
+                    xs_d = np.append(xs_d, xs[-1])
+                    ys_d = np.append(ys_d, ys[-1])
 
-            poly = QPolygonF([QPointF(float(x), float(y)) for x, y in zip(xs_d, ys_d)])
+                poly = QPolygonF([QPointF(float(x), float(y)) for x, y in zip(xs_d, ys_d)])
+
+                fill_path = QPainterPath()
+                fill_path.addPolygon(poly)
+                fill_path.lineTo(float(xs_d[-1]), zero_y)
+                fill_path.lineTo(float(xs_d[0]), zero_y)
+                fill_path.closeSubpath()
+
+                ideal_path = None
+                if self._ideal is not None and len(self._ideal) == n_pts:
+                    id_vals = self._ideal[::stride]
+                    id_xs = xs[::stride]
+                    id_ys = py0 + (1.0 - (id_vals + y_bound) / (2.0 * y_bound)) * ph
+                    ideal_path = QPainterPath()
+                    started = False
+                    for i in range(len(id_vals)):
+                        if i > 0 and abs(float(id_vals[i] - id_vals[i - 1])) > 0.75:
+                            started = False
+                        if not started:
+                            ideal_path.moveTo(float(id_xs[i]), float(id_ys[i]))
+                            started = True
+                        else:
+                            ideal_path.lineTo(float(id_xs[i]), float(id_ys[i]))
+
+                self._cached_poly = poly
+                self._cached_fill = fill_path
+                self._cached_ideal = ideal_path
+                self._cached_geom_key = geom_key
 
             # Translucent area fill under curve
-            fill_path = QPainterPath()
-            fill_path.addPolygon(poly)
-            fill_path.lineTo(float(xs_d[-1]), zero_y)
-            fill_path.lineTo(float(xs_d[0]), zero_y)
-            fill_path.closeSubpath()
             fill_col = QColor(ACCENT_CYAN)
             fill_col.setAlpha(24)
-            painter.fillPath(fill_path, QBrush(fill_col))
+            painter.fillPath(self._cached_fill, QBrush(fill_col))
 
             # Ideal analytical target overlay (broken cleanly at discontinuities)
-            if self._ideal is not None and len(self._ideal) == n_pts:
-                id_vals = self._ideal[::stride]
-                id_xs = xs[::stride]
-                id_ys = py0 + (1.0 - (id_vals + y_bound) / (2.0 * y_bound)) * ph
-                ideal_path = QPainterPath()
-                started = False
-                for i in range(len(id_vals)):
-                    if i > 0 and abs(float(id_vals[i] - id_vals[i - 1])) > 0.75:
-                        started = False
-                    if not started:
-                        ideal_path.moveTo(float(id_xs[i]), float(id_ys[i]))
-                        started = True
-                    else:
-                        ideal_path.lineTo(float(id_xs[i]), float(id_ys[i]))
+            if self._cached_ideal is not None:
                 ideal_col = QColor(ACCENT_AMBER)
                 ideal_col.setAlpha(185)
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.setPen(QPen(ideal_col, 1.35, Qt.PenStyle.DashLine))
-                painter.drawPath(ideal_path)
+                painter.drawPath(self._cached_ideal)
 
             # Soft cyan glow + crisp primary curve
             glow_col = QColor(ACCENT_CYAN)
             glow_col.setAlpha(44)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(QPen(glow_col, 5.0))
-            painter.drawPolyline(poly)
+            painter.drawPolyline(self._cached_poly)
 
             painter.setPen(QPen(QColor(ACCENT_CYAN), 2.0))
-            painter.drawPolyline(poly)
+            painter.drawPolyline(self._cached_poly)
 
         painter.restore()
 

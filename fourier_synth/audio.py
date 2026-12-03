@@ -1,7 +1,13 @@
-"""Glitch-free real-time streaming and offline audio engine built on sounddevice."""
+"""Glitch-free real-time streaming and offline audio engine built on sounddevice.
+
+Uses PortAudio's blocking RawOutputStream with a dedicated Python producer thread
+so macOS CoreAudio / OS real-time audio callbacks run 100% in C via PortAudio's
+lock-free ring buffer and NEVER contend for Python's GIL against Qt UI events.
+"""
 
 from __future__ import annotations
 
+import threading
 import numpy as np
 import sounddevice as sd
 
@@ -17,18 +23,20 @@ from fourier_synth.dsp import (
 
 
 AUDIO_BLOCKSIZE = 512
-AUDIO_LATENCY_SEC = 0.025
+AUDIO_LATENCY = "low"  # ~60 ms pure-C PortAudio ring buffer on macOS CoreAudio
 
 
 class AudioEngine:
     """Phase-continuous wavetable audio streamer with smooth per-block crossfading."""
 
-    def __init__(self, blocksize: int = AUDIO_BLOCKSIZE, latency: float = AUDIO_LATENCY_SEC):
+    def __init__(self, blocksize: int = AUDIO_BLOCKSIZE, latency: str | float = AUDIO_LATENCY):
         self.sample_rate = self._detect_sample_rate()
         self.blocksize = int(blocksize)
-        self.latency = float(latency)
+        self.latency = latency
 
-        self._stream = None
+        self._stream: sd.RawOutputStream | None = None
+        self._thread: threading.Thread | None = None
+        self._abort_event = threading.Event()
         self._playback_gen = 0
         self._finished_gen = -1
         self._underflows = 0
@@ -147,11 +155,8 @@ class AudioEngine:
 
         return np.clip(audio * volume * 0.85, -1.0, 1.0).astype(np.float32)
 
-    def callback(self, outdata, frames, _time_info, status):
-        """PortAudio real-time callback with wavetable crossfading and frequency ramp."""
-        if status and getattr(status, "output_underflow", False):
-            self._underflows += 1
-
+    def _render_block(self, out_1d: np.ndarray, frames: int) -> bool:
+        """Fill `out_1d[:frames]` with float32 samples; return True if playback should stop after this block."""
         fade_len = self._fade_len
         looping = self._looping
         fadeout_pos = self._fadeout_pos
@@ -159,14 +164,14 @@ class AudioEngine:
         if fadeout_pos >= 0:
             remaining = max(0, fade_len - fadeout_pos)
             if remaining <= 0:
-                outdata.fill(0.0)
-                raise sd.CallbackStop()
+                out_1d.fill(0.0)
+                return True
             n_render = min(frames, remaining)
         elif not looping:
             remaining = self._total_samples - self._cursor
             if remaining <= 0:
-                outdata.fill(0.0)
-                raise sd.CallbackStop()
+                out_1d.fill(0.0)
+                return True
             n_render = min(frames, remaining)
         else:
             n_render = frames
@@ -229,17 +234,53 @@ class AudioEngine:
                     dist = (self._total_samples - 1) - idx[out_mask]
                     block[out_mask] *= 0.5 * (1.0 - np.cos(np.pi * dist / fade_len))
 
-        outdata[:n_render, 0] = np.clip(block, -1.0, 1.0).astype(np.float32)
+        out_1d[:n_render] = np.clip(block, -1.0, 1.0).astype(np.float32)
         if n_render < frames:
-            outdata[n_render:, 0] = 0.0
+            out_1d[n_render:] = 0.0
 
         self._cursor += n_render
         if fadeout_pos >= 0:
             self._fadeout_pos += n_render
-            if self._fadeout_pos >= fade_len:
-                raise sd.CallbackStop()
-        elif not looping and self._cursor >= self._total_samples:
+            return self._fadeout_pos >= fade_len
+        if not looping and self._cursor >= self._total_samples:
+            return True
+        return False
+
+    def callback(self, outdata, frames, _time_info, status):
+        """Synchronous block renderer kept for direct DSP continuity unit tests."""
+        if status and getattr(status, "output_underflow", False):
+            self._underflows += 1
+        done = self._render_block(outdata[:, 0], frames)
+        if done:
             raise sd.CallbackStop()
+
+    def _producer_loop(self, stream: sd.RawOutputStream, gen: int, abort_event: threading.Event):
+        """Dedicated background producer feeding PortAudio's pure-C lock-free ring buffer."""
+        frames = self.blocksize
+        buf = np.empty(frames, dtype=np.float32)
+        try:
+            while not abort_event.is_set():
+                done = self._render_block(buf, frames)
+                if abort_event.is_set():
+                    break
+                underflow = stream.write(buf)
+                if underflow:
+                    self._underflows += 1
+                if done:
+                    # Flush one silent tail block so hardware finishes playing the fade-out cleanly
+                    if not abort_event.is_set():
+                        buf.fill(0.0)
+                        stream.write(buf)
+                    break
+        except Exception:
+            pass
+        finally:
+            if not abort_event.is_set():
+                try:
+                    stream.stop()
+                except Exception:
+                    pass
+                self._finished_gen = gen
 
     def start(
         self,
@@ -266,25 +307,34 @@ class AudioEngine:
         self.update_params(freq_hz, volume, sine_coef, cos_coef, rebuild_table=True)
         self._cb_prev_freq, self._cb_prev_vol, self._cb_prev_table = self._params
 
-        def _mark_finished(g=gen):
-            self._finished_gen = g
+        abort_event = threading.Event()
+        self._abort_event = abort_event
 
-        self._stream = sd.OutputStream(
+        stream = sd.RawOutputStream(
             samplerate=sr,
             blocksize=self.blocksize,
             latency=self.latency,
             channels=1,
             dtype="float32",
-            callback=self.callback,
-            finished_callback=_mark_finished,
         )
-        self._stream.start()
+        stream.start()
+        self._stream = stream
+
+        thread = threading.Thread(
+            target=self._producer_loop,
+            args=(stream, gen, abort_event),
+            name=f"FourierAudioProducer-{gen}",
+            daemon=True,
+        )
+        self._thread = thread
+        thread.start()
 
     def stop(self, smooth: bool = False):
         if (
             smooth
             and self._stream is not None
-            and getattr(self._stream, "active", False)
+            and self._thread is not None
+            and self._thread.is_alive()
             and self._fade_len > 1
         ):
             self._fadeout_pos = 0
@@ -293,11 +343,21 @@ class AudioEngine:
         self.close()
 
     def close(self):
+        self._abort_event.set()
         stream = self._stream
+        thread = self._thread
         self._stream = None
+        self._thread = None
+
         if stream is not None:
             try:
-                stream.stop()
+                stream.abort()
+            except Exception:
+                pass
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=0.5)
+        if stream is not None:
+            try:
                 stream.close()
             except Exception:
                 pass
@@ -307,7 +367,8 @@ class AudioEngine:
         stream = self._stream
         if stream is None:
             return False
-        if self._finished_gen == self._playback_gen or not getattr(stream, "active", False):
+        thread_done = self._thread is None or not self._thread.is_alive()
+        if self._finished_gen == self._playback_gen or thread_done:
             self.close()
             return True
         return False
