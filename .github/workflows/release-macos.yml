@@ -1,0 +1,164 @@
+name: Build & Upload macOS Apple Silicon (.app)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tags:
+        description: "Comma-separated tags to build (or 'all' for v1.0.0..v2.0.0)"
+        required: true
+        default: "all"
+
+permissions:
+  contents: write
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      tags: ${{ steps.set-tags.outputs.tags }}
+    steps:
+      - id: set-tags
+        shell: python
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAGS: ${{ github.event.inputs.tags }}
+        run: |
+          import json, os
+          all_tags = [
+              "v1.0.0", "v1.1.0", "v1.2.0", "v1.3.0",
+              "v1.4.0", "v1.4.1", "v1.4.2", "v1.5.0", "v2.0.0",
+          ]
+          if os.environ["EVENT_NAME"] == "push":
+              tags = [os.environ["REF_NAME"]]
+          else:
+              raw = os.environ.get("INPUT_TAGS", "all").strip()
+              tags = all_tags if raw.lower() == "all" else [t.strip() for t in raw.split(",") if t.strip()]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write(f"tags={json.dumps(tags)}\n")
+
+  build-arm64:
+    needs: plan
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        tag: ${{ fromJson(needs.plan.outputs.tags) }}
+
+    steps:
+      - name: Checkout repository (full history for tags & icon)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: main
+
+      - name: Verify Apple Silicon runner architecture
+        run: |
+          uname -m
+          test "$(uname -m)" = "arm64"
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        env:
+          TAG: ${{ matrix.tag }}
+        run: |
+          python -m pip install --upgrade pip
+          if [[ "$TAG" == v2.* ]]; then
+            pip install "PySide6>=6.7" "numpy>=2.0" "sounddevice>=0.5" pyinstaller
+          else
+            pip install "PySide6>=6.7" "matplotlib>=3.9" "numpy>=2.0" "sounddevice>=0.5" pyinstaller
+          fi
+
+      - name: Build, smoke-test, and package macOS arm64 .app
+        env:
+          TAG: ${{ matrix.tag }}
+        run: |
+          python - <<'PY'
+          import os, plistlib, shutil, subprocess, time
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          version = tag.lstrip("v")
+          repo_dir = Path.cwd()
+          icon_icns = repo_dir / "assets" / "icon.icns"
+          icon_png = repo_dir / "assets" / "icon.png"
+
+          build_dir = Path("/tmp/fourier_arm64_build") / tag
+          src_dir = build_dir / "src"
+          dist_dir = build_dir / "dist"
+          work_dir = build_dir / "work"
+          src_dir.mkdir(parents=True, exist_ok=True)
+
+          archive = subprocess.run(["git", "archive", tag], check=True, stdout=subprocess.PIPE)
+          subprocess.run(["tar", "-x", "-C", str(src_dir)], input=archive.stdout, check=True)
+
+          app_name = "Fourier Series Synthesizer"
+          cmd = [
+              "pyinstaller",
+              "--windowed",
+              "--onedir",
+              "--noconfirm",
+              "--clean",
+              "--name", app_name,
+              "--icon", str(icon_icns),
+              "--osx-bundle-identifier", "com.jpsalap.fourierseriessynthesizer",
+              "--distpath", str(dist_dir),
+              "--workpath", str(work_dir),
+              "--specpath", str(build_dir),
+              "--collect-all", "_sounddevice_data",
+              "--exclude-module", "tkinter",
+              "--exclude-module", "pytest",
+              "--exclude-module", "unittest",
+              "--paths", str(src_dir),
+          ]
+          if icon_png.exists():
+              cmd.extend(["--add-data", f"{icon_png}:assets"])
+          if tag.startswith("v2."):
+              cmd.extend(["--exclude-module", "matplotlib", "--exclude-module", "PIL"])
+          cmd.append(str(src_dir / "main.py"))
+
+          subprocess.run(cmd, cwd=str(src_dir), check=True)
+
+          app_bundle = dist_dir / f"{app_name}.app"
+          plist_path = app_bundle / "Contents" / "Info.plist"
+          with plist_path.open("rb") as fp:
+              plist = plistlib.load(fp)
+          plist["CFBundleShortVersionString"] = version
+          plist["CFBundleVersion"] = version
+          plist["NSHighResolutionCapable"] = True
+          with plist_path.open("wb") as fp:
+              plistlib.dump(plist, fp)
+
+          # Smoke-test offscreen launch
+          exe_path = app_bundle / "Contents" / "MacOS" / app_name
+          env = os.environ.copy()
+          env["QT_QPA_PLATFORM"] = "offscreen"
+          proc = subprocess.Popen([str(exe_path)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+          time.sleep(2.5)
+          if proc.poll() is not None:
+              out, err = proc.communicate(timeout=5)
+              raise RuntimeError(f"Smoke test failed for {tag}:\n{out}\n{err}")
+          proc.terminate()
+          proc.wait(timeout=5)
+
+          zip_path = Path(f"/tmp/FourierSeriesSynthesizer-{tag}-macos-arm64.zip")
+          subprocess.run(
+              ["ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", str(app_bundle), str(zip_path)],
+              check=True,
+          )
+          print(f"Built {zip_path.name} ({zip_path.stat().st_size / (1024*1024):.1f} MB)")
+          PY
+
+      - name: Upload arm64 .app zip to GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ matrix.tag }}
+        run: |
+          gh release upload "$TAG" "/tmp/FourierSeriesSynthesizer-${TAG}-macos-arm64.zip" --clobber
