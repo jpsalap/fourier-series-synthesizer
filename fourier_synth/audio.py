@@ -419,19 +419,18 @@ class AudioEngine:
         # Wait for the producer thread to exit stream.write() before aborting/closing
         # so Linux ALSA Pa_WriteStream never races against Pa_AbortStream/Pa_CloseStream.
         if thread is not None and thread.is_alive():
-            thread.join(timeout=0.5)
-        if stream is not None:
+            thread.join(timeout=1.0)
+        if stream is not None and (thread is None or not thread.is_alive()):
             try:
                 stream.abort()
             except Exception as exc:
                 logger.debug("Error aborting audio stream during close: %s", exc)
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=0.2)
-        if stream is not None:
             try:
                 stream.close()
             except Exception as exc:
                 logger.debug("Error closing audio stream: %s", exc)
+        elif stream is not None:
+            logger.warning("Audio producer thread did not exit before close timeout; skipping unsafe abort")
 
     def poll_finished(self) -> bool:
         """Called on the Qt main thread; returns True when an open stream has finished."""
