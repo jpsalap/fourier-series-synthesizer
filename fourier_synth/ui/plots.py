@@ -246,7 +246,7 @@ class WaveformCanvas(QWidget):
                     xs_d = np.append(xs_d, xs[-1])
                     ys_d = np.append(ys_d, ys[-1])
 
-                poly = QPolygonF([QPointF(float(x), float(y)) for x, y in zip(xs_d, ys_d)])
+                poly = QPolygonF([QPointF(float(x), float(y)) for x, y in zip(xs_d, ys_d, strict=True)])
 
                 fill_path = QPainterPath()
                 fill_path.addPolygon(poly)

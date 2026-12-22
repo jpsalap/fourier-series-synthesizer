@@ -199,7 +199,7 @@ class EpicycleWidget(QWidget):
 
             wave_path = QPainterPath()
             wave_path.moveTo(float(xs[0]), float(ys[0]))
-            for x_pt, y_pt in zip(xs[1:], ys[1:]):
+            for x_pt, y_pt in zip(xs[1:], ys[1:], strict=True):
                 wave_path.lineTo(float(x_pt), float(y_pt))
 
             fill_path = QPainterPath(wave_path)
