@@ -63,6 +63,8 @@ python3 -m http.server 8765 --directory web
 
 Requires **Python 3.10+** (tested on **Python 3.13.5**) and only 3 runtime dependencies (`PySide6`, `numpy`, `sounddevice`).
 
+> **Linux note:** `sounddevice` requires the PortAudio shared library. Install it via your package manager before running the app (for example, `sudo apt-get install libportaudio2` on Debian/Ubuntu, `sudo dnf install portaudio` on Fedora, or `sudo pacman -S portaudio` on Arch Linux).
+
 ### Using Conda (Recommended)
 
 ```bash
@@ -99,8 +101,23 @@ python main.py
 
 ## Running Tests
 
+Python desktop & DSP suite:
+
 ```bash
 python -m unittest discover -s tests -v
+```
+
+Web JavaScript suite (zero npm dependencies, requires Node.js 20+):
+
+```bash
+npm test
+# or: node --test tests/js/*.test.js
+```
+
+Linting (Python):
+
+```bash
+ruff check fourier_synth tests main.py
 ```
 
 ## Project Structure
@@ -132,11 +149,20 @@ python -m unittest discover -s tests -v
 │       ├── storage.js             # Desktop-compatible JSON patches, WAV encoder, #patch URL hash
 │       └── app.js                 # Main web UI controller
 ├── .github/workflows/
+│   ├── ci.yml                     # Runs Ruff lint, Python tests, and Node JS tests on push/PR
 │   ├── deploy-pages.yml           # Auto-deploys web/ to GitHub Pages on push to main
 │   └── release-macos.yml          # Builds & signs macOS x86_64 + arm64 .app bundles on tag push
 ├── tests/
-│   ├── test_dsp.py                # Pure DSP, audio continuity, and storage unit tests (no Qt)
+│   ├── fixtures/
+│   │   └── dsp_parity.json        # Shared mathematical & patch fixtures for Python and JS
+│   ├── js/
+│   │   ├── audio.test.js          # WebAudioEngine normalization, limiter, and preflight tests
+│   │   ├── dsp.test.js            # Web DSP, Chebyshev, preset, and offline synthesis tests
+│   │   └── storage.test.js        # Web JSON patch, URL hash, and WAV header tests
+│   ├── test_dsp.py                # Pure DSP, audio continuity/anti-aliasing, and storage tests
 │   └── test_ui.py                 # Offscreen PySide6 integration & live audio underflow tests
+├── package.json                   # Zero-dependency Node ESM test runner script
+├── pyproject.toml                 # Ruff linter configuration
 ├── requirements.txt               # Minimal runtime dependencies (PySide6, numpy, sounddevice)
 ├── assets/
 │   ├── screenshot.png             # Main UI preview (native QPainter plots + piano)

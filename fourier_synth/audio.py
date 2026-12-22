@@ -7,6 +7,7 @@ lock-free ring buffer and NEVER contend for Python's GIL against Qt UI events.
 
 from __future__ import annotations
 
+import logging
 import threading
 import numpy as np
 import sounddevice as sd
@@ -21,6 +22,8 @@ from fourier_synth.dsp import (
     sample_wavetable,
 )
 
+
+logger = logging.getLogger(__name__)
 
 AUDIO_BLOCKSIZE = 512
 AUDIO_LATENCY = "low"  # ~60 ms pure-C PortAudio ring buffer on macOS CoreAudio
@@ -40,6 +43,7 @@ class AudioEngine:
         self._playback_gen = 0
         self._finished_gen = -1
         self._underflows = 0
+        self._last_error: str | None = None
 
         self._phase = 0.0
         self._cursor = 0
@@ -50,9 +54,11 @@ class AudioEngine:
 
         empty_table = np.zeros(WAVETABLE_SIZE + 1, dtype=np.float64)
         self._params = (440.0, 0.5, empty_table)
+        self._target_max_h = 0
         self._cb_prev_freq = 440.0
         self._cb_prev_vol = 0.5
         self._cb_prev_table = empty_table
+        self._cb_prev_max_h = 0
 
     @staticmethod
     def _detect_sample_rate() -> int:
@@ -77,12 +83,41 @@ class AudioEngine:
     def underflows(self) -> int:
         return self._underflows
 
+    @property
+    def last_error(self) -> str | None:
+        return self._last_error
+
+    def consume_last_error(self) -> str | None:
+        err = self._last_error
+        self._last_error = None
+        return err
+
+    @staticmethod
+    def _highest_audible_harmonic(
+        sine_coef: np.ndarray,
+        cos_coef: np.ndarray,
+        freq_hz: float,
+        sample_rate: float,
+    ) -> int:
+        if freq_hz <= 0.0 or sample_rate <= 0.0:
+            return 0
+        nyquist = sample_rate * 0.5
+        max_audible = min(len(sine_coef), int(np.floor((nyquist - 1e-6) / freq_hz)))
+        if max_audible < 1:
+            return 0
+        active = np.flatnonzero(
+            (np.abs(sine_coef[:max_audible]) > ACTIVE_EPS)
+            | (np.abs(cos_coef[:max_audible]) > ACTIVE_EPS)
+        )
+        return int(active[-1]) + 1 if len(active) else 0
+
     def preflight_check(
         self,
         freq_hz: float,
         volume: float,
         sine_coef: np.ndarray,
         cos_coef: np.ndarray,
+        sample_rate: float | None = None,
     ) -> str | None:
         """Return a user-facing reason if playback would be silent, else None."""
         if volume <= 0.0:
@@ -95,7 +130,8 @@ class AudioEngine:
         if not has_active:
             return "Signal is silent — raise a fader or select a preset."
 
-        nyquist = self.sample_rate * 0.5
+        sr = float(sample_rate) if sample_rate is not None and sample_rate > 0 else float(self.sample_rate)
+        nyquist = sr * 0.5
         max_audible = min(NUM_HARMONICS, int(np.floor((nyquist - 1e-6) / freq_hz)))
         has_audible = max_audible >= 1 and bool(
             np.any(np.abs(sine_coef[:max_audible]) > ACTIVE_EPS)
@@ -118,6 +154,9 @@ class AudioEngine:
     ):
         if rebuild_table and sine_coef is not None and cos_coef is not None:
             table = build_bandlimited_wavetable(sine_coef, cos_coef, freq_hz, self.sample_rate)
+            self._target_max_h = self._highest_audible_harmonic(
+                sine_coef, cos_coef, freq_hz, self.sample_rate
+            )
         else:
             table = self._params[2]
         self._params = (float(freq_hz), float(volume), table)
@@ -177,44 +216,68 @@ class AudioEngine:
             n_render = frames
 
         target_freq, target_vol, target_table = self._params
+        target_max_h = self._target_max_h
         prev_freq = self._cb_prev_freq
         prev_vol = self._cb_prev_vol
         prev_table = self._cb_prev_table
+        prev_max_h = self._cb_prev_max_h
         sr = self.sample_rate
 
-        # Smooth phase-continuous frequency ramp when pitch changes mid-stream
-        if abs(target_freq - prev_freq) > 1e-6 and n_render > 1:
-            alpha_f = np.linspace(0.0, 1.0, n_render, endpoint=False, dtype=np.float64)
-            inst_steps = (2.0 * np.pi / sr) * (prev_freq + alpha_f * (target_freq - prev_freq))
-            cum = np.empty(n_render, dtype=np.float64)
-            cum[0] = 0.0
-            np.cumsum(inst_steps[:-1], out=cum[1:])
-            phases_1 = self._phase + cum
-            self._phase = float((self._phase + cum[-1] + inst_steps[-1]) % (2.0 * np.pi))
-        else:
-            step = 2.0 * np.pi * target_freq / sr
-            phases_1 = self._phase + step * np.arange(n_render, dtype=np.float64)
-            self._phase = float((self._phase + step * n_render) % (2.0 * np.pi))
-
-        # Smooth per-block crossfade when wavetable or volume changed (eliminates zipper noise)
+        freq_changed = abs(target_freq - prev_freq) > 1e-6
         table_changed = target_table is not prev_table
         vol_changed = abs(target_vol - prev_vol) > 1e-6
 
-        if table_changed and n_render > 1:
-            alpha = np.linspace(0.0, 1.0, n_render, endpoint=False, dtype=np.float64)
-            old_sig = sample_wavetable(prev_table, phases_1) * prev_vol
-            new_sig = sample_wavetable(target_table, phases_1) * target_vol
+        # If sweeping frequency across prev_table or target_table would push any
+        # harmonic above Nyquist, crossfade each table at its own alias-free pitch.
+        hi_freq = max(prev_freq, target_freq)
+        ramp_would_alias = freq_changed and (
+            max(prev_max_h, target_max_h) * hi_freq >= (sr * 0.5 - 1e-6)
+        )
+
+        if ramp_would_alias and n_render > 1:
+            idx_f = np.arange(n_render, dtype=np.float64)
+            step_old = 2.0 * np.pi * prev_freq / sr
+            step_new = 2.0 * np.pi * target_freq / sr
+            phases_old = self._phase + step_old * idx_f
+            phases_new = self._phase + step_new * idx_f
+            self._phase = float((self._phase + step_new * n_render) % (2.0 * np.pi))
+
+            alpha = 0.5 * (1.0 - np.cos(np.pi * idx_f / n_render))
+            old_sig = sample_wavetable(prev_table, phases_old) * prev_vol
+            new_sig = sample_wavetable(target_table, phases_new) * target_vol
             block = (old_sig + alpha * (new_sig - old_sig)) * 0.85
-        elif vol_changed and n_render > 1:
-            alpha = np.linspace(0.0, 1.0, n_render, endpoint=False, dtype=np.float64)
-            gain = (prev_vol + alpha * (target_vol - prev_vol)) * 0.85
-            block = sample_wavetable(target_table, phases_1) * gain
         else:
-            block = sample_wavetable(target_table, phases_1) * (target_vol * 0.85)
+            # Smooth phase-continuous frequency ramp when pitch changes mid-stream
+            if freq_changed and n_render > 1:
+                alpha_f = np.linspace(0.0, 1.0, n_render, endpoint=False, dtype=np.float64)
+                inst_steps = (2.0 * np.pi / sr) * (prev_freq + alpha_f * (target_freq - prev_freq))
+                cum = np.empty(n_render, dtype=np.float64)
+                cum[0] = 0.0
+                np.cumsum(inst_steps[:-1], out=cum[1:])
+                phases_1 = self._phase + cum
+                self._phase = float((self._phase + cum[-1] + inst_steps[-1]) % (2.0 * np.pi))
+            else:
+                step = 2.0 * np.pi * target_freq / sr
+                phases_1 = self._phase + step * np.arange(n_render, dtype=np.float64)
+                self._phase = float((self._phase + step * n_render) % (2.0 * np.pi))
+
+            # Smooth per-block crossfade when wavetable or volume changed (eliminates zipper noise)
+            if table_changed and n_render > 1:
+                alpha = np.linspace(0.0, 1.0, n_render, endpoint=False, dtype=np.float64)
+                old_sig = sample_wavetable(prev_table, phases_1) * prev_vol
+                new_sig = sample_wavetable(target_table, phases_1) * target_vol
+                block = (old_sig + alpha * (new_sig - old_sig)) * 0.85
+            elif vol_changed and n_render > 1:
+                alpha = np.linspace(0.0, 1.0, n_render, endpoint=False, dtype=np.float64)
+                gain = (prev_vol + alpha * (target_vol - prev_vol)) * 0.85
+                block = sample_wavetable(target_table, phases_1) * gain
+            else:
+                block = sample_wavetable(target_table, phases_1) * (target_vol * 0.85)
 
         self._cb_prev_freq = target_freq
         self._cb_prev_vol = target_vol
         self._cb_prev_table = target_table
+        self._cb_prev_max_h = target_max_h
 
         # Apply smooth 15 ms cosine fade-in / fade-out across block boundaries
         if fade_len > 1:
@@ -272,14 +335,16 @@ class AudioEngine:
                         buf.fill(0.0)
                         stream.write(buf)
                     break
-        except Exception:
-            pass
+        except Exception as exc:
+            if not abort_event.is_set():
+                self._last_error = str(exc) or type(exc).__name__
+                logger.exception("Audio producer loop failed during playback")
         finally:
             if not abort_event.is_set():
                 try:
                     stream.stop()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Error stopping audio stream after playback: %s", exc)
                 self._finished_gen = gen
 
     def start(
@@ -297,6 +362,7 @@ class AudioEngine:
         self._playback_gen += 1
         gen = self._playback_gen
         self._underflows = 0
+        self._last_error = None
         self._phase = 0.0
         self._cursor = 0
         self._total_samples = total
@@ -306,6 +372,7 @@ class AudioEngine:
 
         self.update_params(freq_hz, volume, sine_coef, cos_coef, rebuild_table=True)
         self._cb_prev_freq, self._cb_prev_vol, self._cb_prev_table = self._params
+        self._cb_prev_max_h = self._target_max_h
 
         abort_event = threading.Event()
         self._abort_event = abort_event

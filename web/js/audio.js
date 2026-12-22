@@ -9,14 +9,16 @@ export class WebAudioEngine {
   constructor() {
     this.ctx = null;
     this.masterGain = null;
+    this.limiter = null;
 
     this._mainOsc = null;
+    this._mainNormGain = null;
     this._mainGain = null;
     this._mainStopTimer = null;
     this._isPlayingMain = false;
     this._looping = false;
 
-    /** @type {Map<number, {osc: OscillatorNode, gain: GainNode}>} */
+    /** @type {Map<number, {osc: OscillatorNode, normGain: GainNode, gain: GainNode, freqHz: number}>} */
     this._pianoVoices = new Map();
 
     this._freq = 440.0;
@@ -43,7 +45,19 @@ export class WebAudioEngine {
       this.ctx = new AudioCtx();
       this.masterGain = this.ctx.createGain();
       this.masterGain.gain.value = this._volume * 0.85;
-      this.masterGain.connect(this.ctx.destination);
+      if (typeof this.ctx.createDynamicsCompressor === 'function') {
+        this.limiter = this.ctx.createDynamicsCompressor();
+        this.limiter.threshold.value = -1.0;
+        this.limiter.knee.value = 0.0;
+        this.limiter.ratio.value = 20.0;
+        this.limiter.attack.value = 0.001;
+        this.limiter.release.value = 0.05;
+        this.masterGain.connect(this.limiter);
+        this.limiter.connect(this.ctx.destination);
+      } else {
+        this.limiter = null;
+        this.masterGain.connect(this.ctx.destination);
+      }
       this._rebuildPeriodicWave();
     }
     if (this.ctx.state === 'suspended') {
@@ -51,7 +65,12 @@ export class WebAudioEngine {
     }
   }
 
-  preflightCheck(freqHz, volume, sineCoef, cosCoef) {
+  computeNormScale(freqHz, sampleRate = this.sampleRate) {
+    const peak = estimateAudiblePeak(this._sineCoef, this._cosCoef, freqHz, sampleRate);
+    return peak > 1.0 ? 1.0 / peak : 1.0;
+  }
+
+  preflightCheck(freqHz, volume, sineCoef, cosCoef, sampleRate = this.sampleRate) {
     if (volume <= 0) {
       return 'Volume is muted (0%) — turn up Vol to hear audio.';
     }
@@ -65,7 +84,8 @@ export class WebAudioEngine {
     if (!hasActive) {
       return 'Signal is silent — raise a fader or select a preset.';
     }
-    const nyquist = this.sampleRate * 0.5;
+    const sr = Number.isFinite(sampleRate) && sampleRate > 0 ? sampleRate : this.sampleRate;
+    const nyquist = sr * 0.5;
     const maxAudible = Math.min(NUM_HARMONICS, Math.floor((nyquist - 1e-6) / freqHz));
     let hasAudible = false;
     for (let i = 0; i < maxAudible; i++) {
@@ -84,22 +104,30 @@ export class WebAudioEngine {
     if (!this.ctx) return;
     const real = new Float32Array(NUM_HARMONICS + 1);
     const imag = new Float32Array(NUM_HARMONICS + 1);
-    const peak = estimateAudiblePeak(this._sineCoef, this._cosCoef, this._freq, this.ctx.sampleRate);
-    this._normScale = peak > 1.0 ? 1.0 / peak : 1.0;
 
+    // Keep raw Fourier coefficients in the PeriodicWave (Web Audio band-limits each
+    // oscillator at its own frequency) and apply frequency-specific peak normalization
+    // via each voice's dedicated normGain node so pitch changes and chords never clip.
     // Web Audio PeriodicWave: x(t) = sum_{n=1..N} [ real[n]*cos(n*w*t) + imag[n]*sin(n*w*t) ]
     for (let n = 1; n <= NUM_HARMONICS; n++) {
-      real[n] = this._cosCoef[n - 1] * this._normScale;
-      imag[n] = this._sineCoef[n - 1] * this._normScale;
+      real[n] = this._cosCoef[n - 1];
+      imag[n] = this._sineCoef[n - 1];
     }
 
     this._periodicWave = this.ctx.createPeriodicWave(real, imag, { disableNormalization: true });
+    this._normScale = this.computeNormScale(this._freq, this.ctx.sampleRate);
 
+    const now = this.ctx.currentTime;
     if (this._mainOsc) {
       this._mainOsc.setPeriodicWave(this._periodicWave);
     }
+    if (this._mainNormGain) {
+      this._mainNormGain.gain.setTargetAtTime(this._normScale, now, 0.006);
+    }
     for (const voice of this._pianoVoices.values()) {
       voice.osc.setPeriodicWave(this._periodicWave);
+      const voiceNorm = this.computeNormScale(voice.freqHz, this.ctx.sampleRate);
+      voice.normGain.gain.setTargetAtTime(voiceNorm, now, 0.006);
     }
   }
 
@@ -108,14 +136,20 @@ export class WebAudioEngine {
     this._cosCoef.set(cosCoef);
     if (this.ctx) {
       this._rebuildPeriodicWave();
+    } else {
+      this._normScale = this.computeNormScale(this._freq, this.sampleRate);
     }
   }
 
   updateFrequency(freqHz) {
     this._freq = freqHz;
+    this._normScale = this.computeNormScale(freqHz, this.sampleRate);
     if (this.ctx && this._mainOsc) {
       const now = this.ctx.currentTime;
       this._mainOsc.frequency.setTargetAtTime(freqHz, now, 0.012);
+      if (this._mainNormGain) {
+        this._mainNormGain.gain.setTargetAtTime(this._normScale, now, 0.006);
+      }
     }
   }
 
@@ -159,18 +193,22 @@ export class WebAudioEngine {
     this.masterGain.gain.setTargetAtTime(volume * 0.85, now, 0.01);
 
     const osc = this.ctx.createOscillator();
+    const normGain = this.ctx.createGain();
     const gain = this.ctx.createGain();
     osc.frequency.setValueAtTime(freqHz, now);
     osc.setPeriodicWave(this._periodicWave);
+    normGain.gain.setValueAtTime(this._normScale, now);
 
     gain.gain.setValueAtTime(0.0001, now);
     gain.gain.linearRampToValueAtTime(1.0, now + 0.015);
 
-    osc.connect(gain);
+    osc.connect(normGain);
+    normGain.connect(gain);
     gain.connect(this.masterGain);
     osc.onended = () => {
       try {
         osc.disconnect();
+        normGain.disconnect();
         gain.disconnect();
       } catch {
         // Ignore already-disconnected nodes
@@ -179,6 +217,7 @@ export class WebAudioEngine {
     osc.start(now);
 
     this._mainOsc = osc;
+    this._mainNormGain = normGain;
     this._mainGain = gain;
     this._isPlayingMain = true;
 
@@ -200,6 +239,7 @@ export class WebAudioEngine {
     const gain = this._mainGain;
     const wasPlaying = this._isPlayingMain;
     this._mainOsc = null;
+    this._mainNormGain = null;
     this._mainGain = null;
     this._isPlayingMain = false;
 
@@ -240,20 +280,25 @@ export class WebAudioEngine {
 
     const now = this.ctx.currentTime;
     const osc = this.ctx.createOscillator();
+    const normGain = this.ctx.createGain();
     const gain = this.ctx.createGain();
+    const voiceNorm = this.computeNormScale(freqHz, this.ctx.sampleRate);
     osc.frequency.setValueAtTime(freqHz, now);
     osc.setPeriodicWave(this._periodicWave);
+    normGain.gain.setValueAtTime(voiceNorm, now);
 
     // Gentle per-voice headroom scaling so multi-note chords stay clean
     const voiceLevel = 0.72 / Math.sqrt(Math.max(1, this._pianoVoices.size + 1));
     gain.gain.setValueAtTime(0.0001, now);
     gain.gain.linearRampToValueAtTime(voiceLevel, now + 0.015);
 
-    osc.connect(gain);
+    osc.connect(normGain);
+    normGain.connect(gain);
     gain.connect(this.masterGain);
     osc.onended = () => {
       try {
         osc.disconnect();
+        normGain.disconnect();
         gain.disconnect();
       } catch {
         // Ignore already-disconnected nodes
@@ -261,7 +306,7 @@ export class WebAudioEngine {
     };
     osc.start(now);
 
-    this._pianoVoices.set(midi, { osc, gain });
+    this._pianoVoices.set(midi, { osc, normGain, gain, freqHz });
     // Only rebalance previously held voices so we don't clobber the new voice's attack ramp
     this._rebalancePianoVoices(midi);
     return null;

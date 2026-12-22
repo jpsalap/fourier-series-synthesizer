@@ -9,6 +9,7 @@ from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
+    QApplication,
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
@@ -94,6 +95,9 @@ class FourierSynthWindow(QMainWindow):
         self._build_ui()
         self._space_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Space), self)
         self._space_shortcut.activated.connect(self._on_space_shortcut)
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
         self._rebuild_time_basis()
         self.apply_preset("sine")
 
@@ -952,7 +956,10 @@ class FourierSynthWindow(QMainWindow):
             return
         if self.audio.poll_finished():
             self._stream_watch_timer.stop()
+            err = self.audio.consume_last_error()
             self._set_playing_state(False)
+            if err:
+                self.status_bar.showMessage(f"Audio playback error: {err}", 5000)
 
     def _set_playing_state(self, playing: bool):
         self._is_playing = playing
@@ -990,6 +997,19 @@ class FourierSynthWindow(QMainWindow):
         fw = self.focusWidget()
         return isinstance(fw, (QAbstractSpinBox, QLineEdit))
 
+    def eventFilter(self, obj, event):
+        if (
+            event.type() == QEvent.Type.KeyRelease
+            and not event.isAutoRepeat()
+            and self.piano_strip.has_held_keys()
+            and obj is not self
+            and isinstance(obj, QWidget)
+            and obj.window() is self
+        ):
+            if self.piano_strip.handle_key_release(event.key()):
+                return True
+        return super().eventFilter(obj, event)
+
     def keyPressEvent(self, event):
         if (
             self.piano_strip.isVisible()
@@ -1002,11 +1022,7 @@ class FourierSynthWindow(QMainWindow):
         super().keyPressEvent(event)
 
     def keyReleaseEvent(self, event):
-        if (
-            self.piano_strip.isVisible()
-            and not event.isAutoRepeat()
-            and not self._is_text_input_focused()
-        ):
+        if not event.isAutoRepeat():
             if self.piano_strip.handle_key_release(event.key()):
                 event.accept()
                 return
@@ -1018,6 +1034,9 @@ class FourierSynthWindow(QMainWindow):
         super().changeEvent(event)
 
     def closeEvent(self, event):
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
         self.piano_strip.release_all()
         self.epicycle_widget.set_active(False)
         self.stop_playback(smooth=False)

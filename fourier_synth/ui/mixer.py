@@ -46,6 +46,8 @@ class ChevronComboBox(QComboBox):
 class ResettableSlider(QSlider):
     """Vertical fader slider that resets to 0 on double-click."""
 
+    resetRequested = Signal()
+
     def __init__(self, orientation=Qt.Orientation.Vertical, parent=None):
         super().__init__(orientation, parent)
         self.setRange(-100, 100)
@@ -54,7 +56,10 @@ class ResettableSlider(QSlider):
         self.setTickPosition(QSlider.TickPosition.NoTicks)
 
     def mouseDoubleClickEvent(self, event):
+        self.blockSignals(True)
         self.setValue(0)
+        self.blockSignals(False)
+        self.resetRequested.emit()
         event.accept()
 
 
@@ -141,6 +146,9 @@ class HarmonicBankWidget(QFrame):
             slider.valueChanged.connect(
                 lambda val, s=slot: self._on_slider_moved(s, val)
             )
+            slider.resetRequested.connect(
+                lambda s=slot: self._on_slider_reset(s)
+            )
 
             idx_lbl = QLabel(str(slot + 1))
             idx_lbl.setProperty("class", "faderIndex")
@@ -186,6 +194,11 @@ class HarmonicBankWidget(QFrame):
         self.value_labels[slot].setText(self._fmt_value(coef))
         harmonic_idx = self.bank_start + slot
         self.coefficientChanged.emit(harmonic_idx, coef)
+
+    def _on_slider_reset(self, slot: int):
+        self.value_labels[slot].setText(self._fmt_value(0.0))
+        harmonic_idx = self.bank_start + slot
+        self.coefficientChanged.emit(harmonic_idx, 0.0)
 
     def _refresh_tooltips(self):
         for slot, slider in enumerate(self.sliders):

@@ -9,8 +9,8 @@ import unittest
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QEvent, Qt
-from PySide6.QtGui import QFont
+from PySide6.QtCore import QEvent, QPointF, Qt
+from PySide6.QtGui import QFont, QKeyEvent, QMouseEvent
 from PySide6.QtWidgets import QApplication
 
 from fourier_synth.theme import DARK_STYLESHEET, MONO_FONT, UI_FONT
@@ -83,6 +83,73 @@ class TestUI(unittest.TestCase):
         self.app.processEvents()
         self.win._on_space_shortcut()
         self.assertFalse(self.win._is_playing)
+
+    def test_piano_key_release_while_text_input_focused_prevents_stuck_note(self):
+        self.win.piano_btn.setChecked(True)
+        self.win.vol_slider.setValue(1)
+        self.win.setFocus()
+        self.app.processEvents()
+
+        # Press A while window has focus
+        press = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_A, Qt.KeyboardModifier.NoModifier, "a")
+        self.win.keyPressEvent(press)
+        self.app.processEvents()
+        self.assertEqual(self.win.piano_strip.keys._active_midi, 60)
+        self.assertTrue(self.win._piano_playing)
+
+        # Click/focus duration spinbox while holding A, then release A
+        self.win.dur_spin.setFocus()
+        self.app.processEvents()
+        self.assertTrue(self.win._is_text_input_focused())
+
+        release = QKeyEvent(
+            QEvent.Type.KeyRelease, Qt.Key.Key_A, Qt.KeyboardModifier.NoModifier, "a"
+        )
+        QApplication.sendEvent(self.win.dur_spin, release)
+        self.app.processEvents()
+        self.assertIsNone(self.win.piano_strip.keys._active_midi)
+        self.assertFalse(self.win._piano_playing)
+        self.win.stop_playback(smooth=False)
+
+    def test_small_coefficient_double_click_resets_to_exact_zero(self):
+        self.win.terms_spin.setValue(15)
+        self.win.apply_preset("triangle")
+        self.win.cos_bank.bank_combo.setCurrentIndex(1)  # n = 11..20
+        self.app.processEvents()
+
+        # 15th cosine harmonic of triangle is 8 / (pi^2 * 225) ~= 0.00360253, which rounds to slider 0
+        slider = self.win.cos_bank.sliders[4]  # slot 4 -> harmonic 15 (index 14)
+        self.assertGreater(self.win.cos_coef[14], 0.003)
+        self.assertEqual(slider.value(), 0)
+
+        pos = QPointF(slider.rect().center())
+        dbl = QMouseEvent(
+            QEvent.Type.MouseButtonDblClick,
+            pos,
+            pos,
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        slider.mouseDoubleClickEvent(dbl)
+        self.app.processEvents()
+
+        self.assertEqual(self.win.cos_coef[14], 0.0)
+        self.assertEqual(self.win.cos_bank.value_labels[4].text(), "0.00")
+
+    def test_poll_audio_stream_surfaces_producer_error(self):
+        self.win._is_playing = True
+        self.win.audio._stream = object()
+        self.win.audio._thread = None
+        self.win.audio._playback_gen = 3
+        self.win.audio._finished_gen = 3
+        self.win.audio._last_error = "Output device unplugged"
+
+        self.win._poll_audio_stream()
+        self.app.processEvents()
+
+        self.assertFalse(self.win._is_playing)
+        self.assertIn("Output device unplugged", self.win.status_bar.currentMessage())
 
     def test_epicycles_and_font_caching(self):
         self.assertEqual(self.win.piano_strip.keys._label_font.family(), MONO_FONT)

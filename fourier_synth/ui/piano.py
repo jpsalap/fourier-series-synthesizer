@@ -253,7 +253,7 @@ class PianoStripWidget(QFrame):
         self.keys = PianoKeysCanvas(base_octave=4, num_octaves=2)
         self.keys.notePressed.connect(self.notePressed.emit)
         self.keys.noteReleased.connect(self.noteReleased.emit)
-        self._held_key_midis: list[int] = []
+        self._held_keys: list[tuple[int, int]] = []
 
         row.addWidget(self.oct_down_btn)
         row.addWidget(self.oct_lbl)
@@ -263,7 +263,7 @@ class PianoStripWidget(QFrame):
         self._update_octave_ui()
 
     def _shift_octave(self, delta: int):
-        self._held_key_midis.clear()
+        self._held_keys.clear()
         self.keys.set_base_octave(self.keys.base_octave + delta)
         self._update_octave_ui()
 
@@ -273,8 +273,11 @@ class PianoStripWidget(QFrame):
         self.oct_down_btn.setEnabled(b > 2)
         self.oct_up_btn.setEnabled(b < 5)
 
+    def has_held_keys(self) -> bool:
+        return bool(self._held_keys)
+
     def release_all(self):
-        self._held_key_midis.clear()
+        self._held_keys.clear()
         self.keys._mouse_down = False
         if self.keys._active_midi is not None:
             self.keys.release_midi(self.keys._active_midi)
@@ -284,21 +287,24 @@ class PianoStripWidget(QFrame):
         if semitone is None:
             return False
         midi = self.keys.start_midi + semitone
-        if midi in self._held_key_midis:
-            self._held_key_midis.remove(midi)
-        self._held_key_midis.append(midi)
+        self._held_keys = [(k, m) for k, m in self._held_keys if k != qt_key]
+        self._held_keys.append((qt_key, midi))
         self.keys.press_midi(midi)
         return True
 
     def handle_key_release(self, qt_key: int) -> bool:
-        semitone = KEY_SEMITONE_MAP.get(qt_key)
-        if semitone is None:
+        released_midi: int | None = None
+        remaining: list[tuple[int, int]] = []
+        for k, m in self._held_keys:
+            if k == qt_key:
+                released_midi = m
+            else:
+                remaining.append((k, m))
+        if released_midi is None:
             return False
-        midi = self.keys.start_midi + semitone
-        if midi in self._held_key_midis:
-            self._held_key_midis.remove(midi)
-        if self._held_key_midis:
-            self.keys.press_midi(self._held_key_midis[-1])
+        self._held_keys = remaining
+        if self._held_keys:
+            self.keys.press_midi(self._held_keys[-1][1])
         else:
-            self.keys.release_midi(midi)
+            self.keys.release_midi(released_midi)
         return True

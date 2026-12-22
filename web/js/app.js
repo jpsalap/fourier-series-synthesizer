@@ -533,17 +533,18 @@ class FourierSynthApp {
     });
 
     this.el.exportWavBtn.addEventListener('click', () => {
+      const sr = 44100;
       const err = this.audio.preflightCheck(
         this.state.freq,
         this.state.volume,
         this.state.sineCoef,
-        this.state.cosCoef
+        this.state.cosCoef,
+        sr
       );
       if (err) {
         this._setStatus(err, 'warn');
         return;
       }
-      const sr = 44100;
       const samples = synthesizeOfflineBuffer(
         this.state.freq,
         this.state.duration,
